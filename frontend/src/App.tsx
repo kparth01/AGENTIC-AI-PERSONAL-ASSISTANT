@@ -79,6 +79,7 @@ function App() {
       .catch((error) => {
         console.log("Failed to load the topics from chat-history", error);
         if (error?.response?.status === 401) setNeedKey(true);
+        if (error?.response?.status === 503) alert('The assistant API has no access key yet: set APP_ACCESS_KEY on the Railway service.');
       })
       .finally(() => {
         console.log("Request completed...");

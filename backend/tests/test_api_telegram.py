@@ -98,3 +98,11 @@ def test_chat_stream_sse(monkeypatch):
         assert done["type"] == "done" and done["reply"] == "ok" and done["usage"]["total_tokens"] >= 100
         msgs = c.post("/chat-history-messages", json={"content": "", "sessionId": sid}).json()["messages"]
         assert msgs[1]["usage"]["model_calls"] == 2  # usage is stored with the reply for the UI
+
+
+def test_railway_without_access_key_fails_closed(monkeypatch):
+    monkeypatch.setattr(settings, "on_railway", True)
+    with client(monkeypatch, key="") as c:
+        assert c.get("/chat-history").status_code == 503
+        assert c.get("/health").status_code == 200
+    monkeypatch.setattr(settings, "on_railway", False)

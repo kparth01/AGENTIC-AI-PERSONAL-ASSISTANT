@@ -61,6 +61,9 @@ class Settings:
 
     # Web API access
     app_access_key: str = field(default_factory=lambda: os.getenv("APP_ACCESS_KEY", ""))
+    # On Railway the API is public, so it refuses requests until APP_ACCESS_KEY is set.
+    on_railway: bool = field(default_factory=lambda: bool(os.getenv("RAILWAY_ENVIRONMENT_NAME")
+                                                          or os.getenv("RAILWAY_PROJECT_ID")))
     allowed_origins: list[str] = field(default_factory=lambda: _list("ALLOWED_ORIGINS") or ["*"])
 
     # Telegram

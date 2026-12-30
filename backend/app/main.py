@@ -48,7 +48,8 @@ async def lifespan(app: FastAPI):
     telegram = TelegramBot(settings, agent)
     app.state.agent, app.state.browser, app.state.telegram = agent, browser, telegram
     if not settings.app_access_key:
-        logger.warning("APP_ACCESS_KEY is not set: the web API is open to anyone who can reach it")
+        logger.warning("APP_ACCESS_KEY is not set: %s", "the web API refuses all requests until it is"
+                       if settings.on_railway else "the web API is open to anyone who can reach it")
     logger.info("Model %s (%s), context window %s, input ceiling %s", settings.main_model,
                 settings.llm_provider, agent.spec.context_window, settings.context_max_input_tokens)
     await telegram.start()
@@ -64,6 +65,8 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.allowed_origins, allow
 
 
 def require_key(x_access_key: str | None = Header(default=None)) -> None:
+    if not settings.app_access_key and settings.on_railway:
+        raise HTTPException(status_code=503, detail="Set APP_ACCESS_KEY on the Railway service to enable the API")
     if settings.app_access_key and not secrets.compare_digest(x_access_key or "", settings.app_access_key):
         raise HTTPException(status_code=401, detail="Invalid or missing access key")
 
