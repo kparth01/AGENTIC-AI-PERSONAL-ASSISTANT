@@ -1,0 +1,43 @@
+# Local stack: Postgres + API (with Chromium) + web UI.   docker compose up -d --build
+# UI http://localhost:5173 · API http://localhost:8000
+# Lighter option on the Mac: run only Postgres here and the API with uvicorn (see README).
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: assistant
+      POSTGRES_PASSWORD: assistant
+      POSTGRES_DB: assistant
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U assistant -d assistant"]
+      interval: 5s
+      retries: 20
+
+  backend:
+    build: ./backend
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://assistant:assistant@postgres:5432/assistant
+      PUBLIC_BASE_URL: ""
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    shm_size: "512m"   # Chromium
+    cpus: 2
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://localhost:8000
+    ports:
+      - "127.0.0.1:5173:80"
+
+volumes:
+  pgdata:

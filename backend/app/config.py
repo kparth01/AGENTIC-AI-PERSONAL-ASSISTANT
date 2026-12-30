@@ -1,0 +1,87 @@
+"""All settings come from environment variables, so Railway and local runs share one code path."""
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+
+def _bool(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None or value == "":
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _int(name: str, default: int) -> int:
+    value = os.getenv(name)
+    return int(value) if value not in (None, "") else default
+
+
+def _list(name: str) -> list[str]:
+    return [v.strip() for v in os.getenv(name, "").split(",") if v.strip()]
+
+
+def _public_base_url() -> str:
+    explicit = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+    if explicit:
+        return explicit
+    railway_domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+    return f"https://{railway_domain}" if railway_domain else ""
+
+
+@dataclass
+class Settings:
+    # LLM provider: "anthropic" or "openai" (any OpenAI-compatible API, including Ollama's /v1).
+    llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "anthropic").lower())
+    main_model: str = field(default_factory=lambda: os.getenv("MAIN_MODEL", ""))
+    # Cheaper model for housekeeping: chat titles, context summaries, memory extraction.
+    small_model: str = field(default_factory=lambda: os.getenv("SMALL_MODEL", ""))
+    openai_base_url: str = field(default_factory=lambda: os.getenv("OPENAI_BASE_URL", ""))
+    anthropic_effort: str = field(default_factory=lambda: os.getenv("ANTHROPIC_EFFORT", "medium"))
+    anthropic_refusal_fallback: bool = field(default_factory=lambda: _bool("ANTHROPIC_REFUSAL_FALLBACK", True))
+
+    # Context management
+    context_max_input_tokens: int = field(default_factory=lambda: _int("CONTEXT_MAX_INPUT_TOKENS", 100_000))
+    max_agent_steps: int = field(default_factory=lambda: _int("MAX_AGENT_STEPS", 12))
+
+    # Memory
+    memory_auto_extract: bool = field(default_factory=lambda: _bool("MEMORY_AUTO_EXTRACT", True))
+    scratchpad_ttl_hours: int = field(default_factory=lambda: _int("SCRATCHPAD_TTL_HOURS", 24))
+    session_idle_minutes: int = field(default_factory=lambda: _int("SESSION_IDLE_MINUTES", 60))
+
+    # Storage
+    database_url: str = field(default_factory=lambda: os.getenv("DATABASE_URL", "") or "sqlite:///./data/assistant.db")
+    workspace_dir: str = field(default_factory=lambda: os.getenv("WORKSPACE_DIR", "./data/workspace"))
+
+    # Browser
+    browser_enabled: bool = field(default_factory=lambda: _bool("BROWSER_ENABLED", True))
+    browser_idle_seconds: int = field(default_factory=lambda: _int("BROWSER_IDLE_SECONDS", 300))
+    browser_allow_private_hosts: bool = field(default_factory=lambda: _bool("BROWSER_ALLOW_PRIVATE_HOSTS", False))
+    searxng_url: str = field(default_factory=lambda: os.getenv("SEARXNG_URL", ""))
+
+    # Web API access
+    app_access_key: str = field(default_factory=lambda: os.getenv("APP_ACCESS_KEY", ""))
+    allowed_origins: list[str] = field(default_factory=lambda: _list("ALLOWED_ORIGINS") or ["*"])
+
+    # Telegram
+    telegram_bot_token: str = field(default_factory=lambda: os.getenv("TELEGRAM_BOT_TOKEN", ""))
+    telegram_allowed_user_ids: list[str] = field(default_factory=lambda: _list("TELEGRAM_ALLOWED_USER_IDS"))
+    telegram_webhook_secret: str = field(default_factory=lambda: os.getenv("TELEGRAM_WEBHOOK_SECRET", ""))
+    # "webhook" (needs a public URL), "polling" (local dev), or "auto".
+    telegram_mode: str = field(default_factory=lambda: os.getenv("TELEGRAM_MODE", "auto").lower())
+    public_base_url: str = field(default_factory=_public_base_url)
+
+    owner_name: str = field(default_factory=lambda: os.getenv("OWNER_NAME", "Parth"))
+    owner_timezone: str = field(default_factory=lambda: os.getenv("OWNER_TIMEZONE", "Asia/Singapore"))
+
+    def __post_init__(self) -> None:
+        if not self.main_model:
+            self.main_model = "claude-opus-5-5" if self.llm_provider == "anthropic" else "gpt-4.1-mini"
+        if not self.small_model:
+            self.small_model = "claude-haiku-5-5" if self.llm_provider == "anthropic" else self.main_model
+        # SQLAlchemy needs the explicit driver-less scheme; Railway hands out postgres:// on some plugins.
+        if self.database_url.startswith("postgres://"):
+            self.database_url = "postgresql://" + self.database_url[len("postgres://"):]
+
+
+settings = Settings()

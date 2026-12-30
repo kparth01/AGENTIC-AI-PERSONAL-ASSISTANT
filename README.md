@@ -1,0 +1,81 @@
+# Agentic AI Personal Assistant
+
+Jarvis grown into an always-on personal assistant: chat from **Telegram** or the **web UI**, with temporary and permanent memory, context sized to the active model, and a real headless **browser** it can drive. It is built from [JARVIS](https://github.com/kparth01/jarvis-my-personal-ai-assistant) and deploys to **Railway**.
+
+```
+ Telegram ──webhook──┐                        ┌── web_search / fetch_url
+                     ▼                        ├── browser_* (headless Chromium, Playwright)
+ Web UI (React) ──► FastAPI ──► Agent harness ├── remember / recall / forget_memory   (permanent)
+                                  │           ├── scratchpad_write / scratchpad_read  (temporary)
+                                  │           └── calculate, current_time, files (sandboxed)
+                                  ▼
+                      Claude (default) or OpenAI / Ollama
+                                  │
+                              PostgreSQL: chats, summaries, scratchpad, memories
+```
+
+## The harness (`backend/app/harness`)
+
+One turn: **load memory → size the context → tool loop → save → learn.**
+
+| Piece | File | What it does |
+|---|---|---|
+| Agent loop | `agent.py` | Calls the model with tools until it answers. Stops at `MAX_AGENT_STEPS` or when the turn's context budget runs out, then asks for a final answer. One turn at a time per chat. A failed turn is never saved. |
+| Context management | `context.py`, `model_registry.py` | Each model has its context window and output limit. Budget = `min(window − output, CONTEXT_MAX_INPUT_TOKENS) × 0.9`, split between system and tools (fixed), memories (~10%), the current tool loop (~35%) and history. Old turns are **summarised, not dropped**, by the small model. Tool results are cut to a size that scales with the budget, so a 32k Ollama model and 1M-token Claude both work. Token estimates are corrected using the counts the API reports. |
+| Temporary memory | `memory.py` · `ShortTermMemory` | Per chat: transcript, rolling summary, and a **scratchpad** of working notes that expire after `SCRATCHPAD_TTL_HOURS`. Active sessions are cached in memory and evicted after `SESSION_IDLE_MINUTES` idle. |
+| Permanent memory | `memory.py` · `LongTermMemory` | Durable facts shared by every chat and channel. Saved by the `remember` tool or extracted automatically after each turn (`MEMORY_AUTO_EXTRACT`). Duplicates are merged. Core memories (importance ≥ 4) plus the best keyword matches are added to every turn within the memory budget. |
+| Prompt stability | `agent.py` | The system prompt and tool list never change, so the cached prefix stays warm. Everything per-turn (time, memories, summary, notes) goes in a `<context>` block on the latest message. The transcript stores only what you typed. |
+
+Claude-specific details (`llm/anthropic_llm.py`): official `anthropic` SDK; within a turn, Claude's blocks (including thinking) are replayed unchanged and the history is append-only; prompt caching is on; `output_config.effort` comes from `ANTHROPIC_EFFORT`; the **server-side refusal fallback** (`fallbacks: "default"`) is on by default for Opus 5.5, Sonnet 5.5 and Fable. Turn it off with `ANTHROPIC_REFUSAL_FALLBACK=false`.
+
+## Browser (`backend/app/tools/browser.py`)
+
+A headless Chromium the agent drives step by step: `browser_open` returns the page text plus numbered interactive elements; then `browser_click`, `browser_type` (optionally press Enter), `browser_scroll`, `browser_find`, `browser_back`, `browser_screenshot` (sent to you on Telegram and in the UI) and `browser_close`. Each chat gets its own browser context. The browser starts on first use and stops after `BROWSER_IDLE_SECONDS` idle, so it uses no RAM while unused. Navigation to localhost, private IPs and `*.railway.internal` is blocked. The system prompt tells it not to enter passwords or payment details, or to submit anything on your behalf, without your go-ahead.
+
+## Telegram
+
+1. Create a bot with [@BotFather](https://t.me/BotFather) and put the token in `TELEGRAM_BOT_TOKEN`.
+2. Message the bot `/whoami` and put the ID it returns in `TELEGRAM_ALLOWED_USER_IDS`. **Everyone else is refused**, and with an empty list nobody is answered.
+3. On Railway the webhook registers itself at `https://$RAILWAY_PUBLIC_DOMAIN/telegram/webhook` (set `TELEGRAM_WEBHOOK_SECRET` so only Telegram can call it). Locally the bot uses long polling, so no public URL is needed.
+
+Commands: `/new` (fresh chat; temporary memory reset), `/memories`, `/forget <n>`, `/whoami`. Voice notes are transcribed when `OPENAI_API_KEY` is set. Telegram chats also appear in the web UI sidebar.
+
+## Run locally (light on the Mac)
+
+```bash
+cp .env.example .env              # add ANTHROPIC_API_KEY (or OpenAI / Ollama settings)
+cd backend
+python3.12 -m venv .venv && source .venv/bin/activate
+pip install -r requirements-dev.txt
+playwright install chromium       # only if you want the browser tools locally; else BROWSER_ENABLED=false
+set -a; source ../.env; set +a
+uvicorn app.main:app --reload     # API on :8000, SQLite in backend/data/ unless DATABASE_URL is set
+
+cd ../frontend && npm install && npm run dev   # UI on :5173
+```
+
+Tests (no API keys needed, the LLM is faked): `cd backend && pytest`. The whole stack in Docker: `docker compose up -d --build` (heavier, since it builds Chromium into the image).
+
+## Deploy to Railway
+
+One project with three services, deployed from this repo:
+
+| Service | Source | Root directory | Variables |
+|---|---|---|---|
+| `Postgres` | Railway Postgres template | — | — |
+| `assistant-api` | this repo | `backend` | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `ANTHROPIC_API_KEY`, `APP_ACCESS_KEY`, `ALLOWED_ORIGINS=https://<ui domain>`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_WEBHOOK_SECRET` |
+| `assistant-ui` | this repo | `frontend` | `VITE_API_URL=https://<api domain>` (used at build time) |
+
+Generate a public domain for both app services. Each service's `railway.json` sets the Dockerfile build, the health check, a single replica (the agent keeps per-chat locks in memory) and watch paths, so a push only rebuilds what changed.
+
+Cost notes: the API idles at roughly 150–250 MB of RAM, and Chromium adds about 300 MB only while a browsing task runs. Set `BROWSER_ENABLED=false` to never start it. `CONTEXT_MAX_INPUT_TOKENS` caps model spend per call; `SMALL_MODEL` handles housekeeping cheaply.
+
+## API
+
+Same routes as the JARVIS UI (`/chat`, `/add-new`, `/delete-chat`, `/chat-history`, `/chat-history-messages`, `DELETE /context`), plus `GET/POST /memories`, `DELETE /memories/{id}`, `GET /status`, `GET /auth/check`, `POST /telegram/webhook` and `GET /health`. Everything except health and the webhook needs the `X-Access-Key` header when `APP_ACCESS_KEY` is set.
+
+## Not carried over from JARVIS
+
+- Local Whisper and Coqui TTS: too heavy for a small Railway service. Telegram voice notes use OpenAI transcription instead.
+- The `run_command` shell tool: unsafe on an internet-facing server. File tools are confined to `WORKSPACE_DIR`.
+- SearXNG as a required service: it is optional now (`SEARXNG_URL`), with DuckDuckGo as the default.
