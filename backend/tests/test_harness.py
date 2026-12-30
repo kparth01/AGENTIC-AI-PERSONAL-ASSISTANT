@@ -246,3 +246,22 @@ async def test_missing_api_key_is_reported_not_crashing(monkeypatch):
     state = agent.short_term.create_session()
     result = await agent.run_turn(state.session_id, "hello")
     assert "OPENAI_API_KEY is not set" in result.reply
+
+
+async def test_retired_model_is_reported_clearly(monkeypatch):
+    import httpx
+    import openai
+    from app.llm.openai_llm import OpenAILLM
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test")
+    llm = OpenAILLM()
+
+    async def gone(**kwargs):
+        request = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        raise openai.NotFoundError("retired", response=httpx.Response(404, request=request), body=None)
+
+    monkeypatch.setattr(llm.client.chat.completions, "create", gone)
+    agent = make_agent(llm)
+    state = agent.short_term.create_session()
+    result = await agent.run_turn(state.session_id, "hello")
+    assert "isn't available on this OpenAI account" in result.reply

@@ -86,7 +86,7 @@ class Settings:
             self.main_model = "claude-opus-5-5" if self.llm_provider == "anthropic" else "gpt-4.1-mini"
         if not self.small_model:
             self.small_model = "claude-haiku-5-5" if self.llm_provider == "anthropic" else (
-                "gpt-4.1-nano" if self.main_model.startswith("gpt-") else self.main_model)
+                self.main_model)  # gpt-4.1-nano was retired; the main model does housekeeping too
         if not self.available_models:
             self.available_models = {
                 "anthropic": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],

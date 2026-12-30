@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 
+import openai
 from openai import AsyncOpenAI
 
 from .base import LLMClient, LLMConfigError, LLMResponse, StreamEvent, ToolCall
@@ -109,9 +110,20 @@ class OpenAILLM(LLMClient):
             "cache_read_tokens": (getattr(details, "cached_tokens", 0) or 0) if details else 0,
         }
 
+    async def _create(self, **kwargs):
+        """chat.completions.create, with account problems turned into a message the owner can act on."""
+        try:
+            return await self.client.chat.completions.create(**kwargs)
+        except openai.NotFoundError as exc:
+            raise LLMConfigError(f"The model {kwargs.get('model')} isn't available on this OpenAI account "
+                                 "(it may be retired). Pick another model, or change MAIN_MODEL / "
+                                 "AVAILABLE_MODELS on the server.") from exc
+        except openai.AuthenticationError as exc:
+            raise LLMConfigError("OpenAI rejected the API key (it may be expired or revoked). "
+                                 "Set a new OPENAI_API_KEY on the server.") from exc
+
     async def complete(self, *, model, system, messages, tools=None, max_tokens=4096) -> LLMResponse:
-        response = await self.client.chat.completions.create(**self._request(model, system, messages, tools,
-                                                                             max_tokens))
+        response = await self._create(**self._request(model, system, messages, tools, max_tokens))
         choice = response.choices[0]
         tool_calls = self._tool_calls([(tc.id, tc.function.name, tc.function.arguments)
                                        for tc in choice.message.tool_calls or []])
@@ -126,7 +138,7 @@ class OpenAILLM(LLMClient):
         calls: dict[int, list[str]] = {}  # index -> [id, name, arguments]
         finish_reason = None
         usage: dict = {}
-        async for chunk in await self.client.chat.completions.create(**kwargs):
+        async for chunk in await self._create(**kwargs):
             if chunk.usage:
                 usage = self._usage(chunk.usage)
             if not chunk.choices:
