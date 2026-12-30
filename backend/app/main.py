@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
 from contextlib import asynccontextmanager
 
@@ -27,6 +28,25 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 # httpx logs every request URL at INFO, and Telegram's URLs carry the bot token.
 for noisy in ("httpx", "httpcore"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+class _RedactBotToken(logging.Filter):
+    """Belt and braces: mask a Telegram bot token wherever it shows up (e.g. in an error's URL)."""
+    pattern = re.compile(r"bot\d+:[A-Za-z0-9_-]{30,}")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        if self.pattern.search(message):
+            record.msg, record.args = self.pattern.sub("bot<redacted>", message), None
+        if record.exc_info and not record.exc_text:
+            record.exc_text = logging.Formatter().formatException(record.exc_info)
+        if record.exc_text:
+            record.exc_text = self.pattern.sub("bot<redacted>", record.exc_text)
+        return True
+
+
+for handler in logging.getLogger().handlers:
+    handler.addFilter(_RedactBotToken())
 logger = logging.getLogger("assistant")
 
 
