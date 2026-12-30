@@ -83,9 +83,12 @@ class Settings:
         if not self.small_model:
             self.small_model = "claude-haiku-5-5" if self.llm_provider == "anthropic" else (
                 "gpt-4.1-nano" if self.main_model.startswith("gpt-") else self.main_model)
-        # SQLAlchemy needs the explicit driver-less scheme; Railway hands out postgres:// on some plugins.
-        if self.database_url.startswith("postgres://"):
-            self.database_url = "postgresql://" + self.database_url[len("postgres://"):]
+        # Railway hands out postgres:// or postgresql://; SQLAlchemy 2.1 maps a bare postgresql://
+        # to psycopg 3, so name the installed psycopg2 driver explicitly.
+        for prefix in ("postgres://", "postgresql://"):
+            if self.database_url.startswith(prefix):
+                self.database_url = "postgresql+psycopg2://" + self.database_url[len(prefix):]
+                break
 
 
 settings = Settings()
