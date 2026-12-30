@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 
-from sqlalchemy import DateTime, Integer, String, Text, create_engine, func
+from sqlalchemy import DateTime, Integer, String, Text, create_engine, func, inspect, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 from .config import settings
@@ -28,6 +28,8 @@ class Chat(Base):
     topic: Mapped[str | None] = mapped_column(String(255))
     channel: Mapped[str] = mapped_column(String(32), default="web")  # web | telegram
     external_id: Mapped[str | None] = mapped_column(String(64), index=True)  # Telegram chat id
+    project_id: Mapped[str | None] = mapped_column(String(64), index=True)
+    model: Mapped[str | None] = mapped_column(String(64))  # model picked in the UI; empty = default
     # Full transcript as JSON [{role, content}], shown in the UI.
     messages: Mapped[str] = mapped_column(Text, default="[]")
     # Rolling summary of the turns that no longer fit the model's context.
@@ -66,6 +68,44 @@ class Memory(Base):
     last_accessed: Mapped[datetime | None] = mapped_column(DateTime)
 
 
+class Project(Base):
+    """A folder of chats with its own standing instructions."""
+
+    __tablename__ = "projects"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    instructions: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class Attachment(Base):
+    """A file uploaded in the web UI. Text is extracted once; images keep their bytes (base64)."""
+
+    __tablename__ = "attachments"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    attachment_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(255))
+    mime: Mapped[str] = mapped_column(String(128))
+    kind: Mapped[str] = mapped_column(String(16))  # text | image
+    size: Mapped[int] = mapped_column(Integer)
+    text: Mapped[str] = mapped_column(Text, default="")
+    data: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class AppSetting(Base):
+    """Settings changed from the web UI (owner name, custom instructions, default model)."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+
+
 def _make_engine(url: str):
     if url.startswith("sqlite"):
         path = url.split("///", 1)[-1]
@@ -79,5 +119,16 @@ engine = _make_engine(settings.database_url)
 SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 
+# Columns added after the first release; create_all doesn't alter existing tables.
+_ADDED_COLUMNS = {"chats": {"project_id": "VARCHAR(64)", "model": "VARCHAR(64)"}}
+
+
 def init_db() -> None:
     Base.metadata.create_all(engine)
+    inspector = inspect(engine)
+    with engine.begin() as conn:
+        for table, columns in _ADDED_COLUMNS.items():
+            have = {c["name"] for c in inspector.get_columns(table)}
+            for name, sql_type in columns.items():
+                if name not in have:
+                    conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}"))

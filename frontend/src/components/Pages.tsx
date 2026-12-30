@@ -1,0 +1,175 @@
+import { useEffect, useState, ReactNode } from 'react';
+import Box from '@mui/material/Box';
+import Typography from '@mui/material/Typography';
+import TextField from '@mui/material/TextField';
+import Button from '@mui/material/Button';
+import MenuItem from '@mui/material/MenuItem';
+import Alert from '@mui/material/Alert';
+import IconButton from '@mui/material/IconButton';
+import Tooltip from '@mui/material/Tooltip';
+import Chip from '@mui/material/Chip';
+import Rating from '@mui/material/Rating';
+import DeleteOutlineIcon from '@mui/icons-material/DeleteOutlined';
+import api, { clearAccessKey, errorText, getAccessKey } from '../api';
+import { BRAND } from '../theme';
+import type { AppSettings, Memory, ModelInfo } from '../types/models';
+
+function Page({ title, subtitle, children }: { title: string, subtitle: string, children: ReactNode }) {
+  return (
+    <Box sx={{ flex: 1, overflowY: 'auto', px: { xs: 2, md: 4 }, py: { xs: 3, md: 5 } }}>
+      <Box sx={{ maxWidth: 760, mx: 'auto' }}>
+        <Typography component="h1" sx={{ fontSize: 28, fontWeight: 600, color: '#0f172a', letterSpacing: '-0.01em' }}>
+          {title}
+        </Typography>
+        <Typography sx={{ color: 'text.secondary', mb: 3 }}>{subtitle}</Typography>
+        {children}
+      </Box>
+    </Box>
+  );
+}
+
+function Card({ title, children }: { title: string, children: ReactNode }) {
+  return (
+    <Box sx={{ border: `1px solid ${BRAND.border}`, borderRadius: 3, p: { xs: 2, md: 3 }, mb: 2.5, bgcolor: '#fff',
+      boxShadow: '0 1px 3px rgba(15,23,42,0.04)' }}>
+      <Typography sx={{ fontWeight: 600, mb: 2 }}>{title}</Typography>
+      {children}
+    </Box>
+  );
+}
+
+export function SettingsPage({ models, settings, status, onSaved, onLock }: {
+  models: ModelInfo[], settings: AppSettings | null, status: any, onSaved: (s: AppSettings) => void,
+  onLock: () => void,
+}) {
+  const [form, setForm] = useState<AppSettings>({ owner_name: '', custom_instructions: '', default_model: '' });
+  const [saving, setSaving] = useState(false);
+  const [message, setMessage] = useState<{ ok: boolean, text: string } | null>(null);
+  useEffect(() => { if (settings) setForm(settings); }, [settings]);
+
+  const save = () => {
+    setSaving(true);
+    setMessage(null);
+    api.put('/settings', form)
+      .then((r) => { onSaved(r.data); setMessage({ ok: true, text: 'Saved.' }); })
+      .catch((err) => setMessage({ ok: false, text: errorText(err) }))
+      .finally(() => setSaving(false));
+  };
+
+  return (
+    <Page title="Settings" subtitle="How Jarvis knows you and which model answers by default.">
+      <Card title="Personalisation">
+        <TextField fullWidth label="Your name" value={form.owner_name} sx={{ mb: 2 }}
+          onChange={(e) => setForm({ ...form, owner_name: e.target.value })} />
+        <TextField fullWidth multiline minRows={4} maxRows={14} label="Custom instructions"
+          value={form.custom_instructions}
+          onChange={(e) => setForm({ ...form, custom_instructions: e.target.value })}
+          placeholder="Anything Jarvis should always keep in mind: how you like answers, your role, preferences."
+          helperText="Applies to every chat on the web and Telegram." />
+      </Card>
+      <Card title="Model">
+        <TextField select fullWidth label="Default model" value={form.default_model || ''}
+          onChange={(e) => setForm({ ...form, default_model: e.target.value })}
+          helperText="New chats start with this model. You can switch per chat from the top bar.">
+          {models.map((m) => (
+            <MenuItem key={m.id} value={m.id}>
+              {m.id}
+              <Typography component="span" sx={{ ml: 1, fontSize: 12, color: 'text.secondary' }}>
+                {Math.round(m.contextWindow / 1000)}k context{m.vision ? ' · images' : ''}
+              </Typography>
+            </MenuItem>
+          ))}
+        </TextField>
+      </Card>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 2, mb: 3 }}>
+        <Button variant="contained" onClick={save} disabled={saving || !settings}>
+          {saving ? 'Saving...' : 'Save changes'}
+        </Button>
+        {message && <Typography sx={{ color: message.ok ? 'success.main' : 'error.main', fontSize: 14 }}>
+          {message.text}</Typography>}
+      </Box>
+      <Card title="Connection">
+        {status ? (
+          <Box sx={{ display: 'grid', gridTemplateColumns: 'max-content 1fr', columnGap: 3, rowGap: 1, fontSize: 14 }}>
+            <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Provider</Typography>
+            <Typography sx={{ fontSize: 14 }}>{status.provider}</Typography>
+            <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Housekeeping model</Typography>
+            <Typography sx={{ fontSize: 14 }}>{status.small_model}</Typography>
+            <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Telegram</Typography>
+            <Typography sx={{ fontSize: 14 }}>{status.telegram}</Typography>
+            <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Tools</Typography>
+            <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.5 }}>
+              {(status.tools || []).map((t: string) => <Chip key={t} label={t} size="small" />)}
+            </Box>
+          </Box>
+        ) : <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Loading...</Typography>}
+        {getAccessKey() && (
+          <Button sx={{ mt: 2 }} color="inherit" variant="outlined" onClick={() => { clearAccessKey(); onLock(); }}>
+            Forget the access key on this browser
+          </Button>
+        )}
+      </Card>
+    </Page>
+  );
+}
+
+export function MemoryPage() {
+  const [memories, setMemories] = useState<Memory[] | null>(null);
+  const [text, setText] = useState('');
+  const [importance, setImportance] = useState<number | null>(3);
+  const [error, setError] = useState('');
+
+  const load = () => api.get('/memories').then((r) => setMemories(r.data.memories))
+    .catch((err) => setError(errorText(err)));
+  useEffect(() => { load(); }, []);
+
+  const add = () => {
+    if (!text.trim()) return;
+    api.post('/memories', { content: text.trim(), category: 'fact', importance: importance || 3 })
+      .then(() => { setText(''); load(); })
+      .catch((err) => setError(errorText(err)));
+  };
+
+  return (
+    <Page title="Memory" subtitle="Permanent memories Jarvis keeps across every chat on the web and Telegram.">
+      {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>{error}</Alert>}
+      <Card title="Add a memory">
+        <TextField fullWidth multiline maxRows={4} value={text} onChange={(e) => setText(e.target.value)}
+          placeholder="e.g. I prefer window seats. My gym is at Tanjong Pagar."
+          onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); add(); } }} />
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mt: 1.5 }}>
+          <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Importance</Typography>
+          <Rating value={importance} onChange={(_, v) => setImportance(v)} size="small" />
+          <Typography sx={{ flex: 1, fontSize: 12, color: 'text.secondary' }}>4+ is always in context</Typography>
+          <Button variant="contained" onClick={add} disabled={!text.trim()}>Remember</Button>
+        </Box>
+      </Card>
+      <Card title={memories ? `${memories.length} memor${memories.length === 1 ? 'y' : 'ies'}` : 'Memories'}>
+        {memories === null && <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Loading...</Typography>}
+        {memories?.length === 0 && (
+          <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>
+            Nothing yet. Tell Jarvis about yourself in a chat, or add something above.
+          </Typography>
+        )}
+        {memories?.map((m) => (
+          <Box key={m.id} sx={{ display: 'flex', alignItems: 'flex-start', gap: 1.5, py: 1.25,
+            borderTop: `1px solid ${BRAND.border}`, '&:first-of-type': { borderTop: 'none', pt: 0 } }}>
+            <Box sx={{ flex: 1 }}>
+              <Typography sx={{ fontSize: 15 }}>{m.content}</Typography>
+              <Box sx={{ display: 'flex', gap: 1, alignItems: 'center', mt: 0.25 }}>
+                <Chip label={m.category} size="small" variant="outlined" sx={{ height: 20, fontSize: 11 }} />
+                <Rating value={m.importance} readOnly size="small" sx={{ fontSize: 14 }} />
+              </Box>
+            </Box>
+            <Tooltip title="Forget">
+              <IconButton size="small" aria-label={`Forget: ${m.content}`}
+                onClick={() => api.delete(`/memories/${m.id}`).then(load).catch((err) => setError(errorText(err)))}>
+                <DeleteOutlineIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          </Box>
+        ))}
+      </Card>
+    </Page>
+  );
+}

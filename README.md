@@ -82,6 +82,23 @@ Cost notes: the API idles at roughly 150–250 MB of RAM, and Chromium adds abou
 
 Same routes as the JARVIS UI (`/chat`, plus the streaming `/chat/stream`, `/add-new`, `/delete-chat`, `/chat-history`, `/chat-history-messages`, `DELETE /context`), plus `GET/POST /memories`, `DELETE /memories/{id}`, `GET /status`, `GET /auth/check`, `POST /telegram/webhook` and `GET /health`. Everything except health and the webhook needs the `X-Access-Key` header when `APP_ACCESS_KEY` is set.
 
+### v6 web app routes
+
+- `GET/POST /chats`, `GET/PATCH/DELETE /chats/{id}`: chat list with titles, opening a chat, renaming it, moving it into or out of a project, or picking its model.
+- `GET /chats/search?q=`: searches chat titles and messages, and returns a snippet for each hit.
+- `GET/POST /projects`, `PATCH/DELETE /projects/{id}`: projects group chats, and their instructions apply to every chat inside. Deleting a project keeps its chats.
+- `GET /models`: the models offered in the picker. These are `MAIN_MODEL` plus `AVAILABLE_MODELS`, a comma-separated list that defaults to the provider's main models.
+- `GET/PUT /settings`: your name, custom instructions (used on web and Telegram) and the default model.
+- `POST /attachments`: takes `{name, mime, data: base64}`. It accepts text and code files, PDFs and images, up to `MAX_UPLOAD_MB` (default 10). Text is extracted once. Images go to vision models.
+- `/chat/stream` also takes `model`, `projectId`, `attachments` (ids) and `disabledTools` (`web`, `browser`), and starts with a `session` event.
+
+## Web UI (v6)
+
+- Floating sidebar: new chat, new project, chat search, Memory, Settings, projects and recent chats.
+- Model picker, a centred empty state, and an input card with file attachments, tool switches, voice dictation (in the browser) and send/stop.
+- Replies stream with Markdown. Sources and the token line appear under each reply.
+- Shortcuts: ⌘/Ctrl+K to search, ⌘/Ctrl+Shift+O for a new chat, ⌘/Ctrl+Shift+E for a new project.
+
 ## Not carried over from JARVIS
 
 - Local Whisper and Coqui TTS: too heavy for a small Railway service. Telegram voice notes use OpenAI transcription instead.

@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
 
 from ..db import Chat, Memory, ScratchNote, SessionLocal, utcnow
 
@@ -52,6 +52,8 @@ class SessionState:
     transcript: list[dict] = field(default_factory=list)
     summary: str = ""
     summarized_upto: int = 0
+    project_id: str | None = None
+    model: str | None = None
     last_access: float = field(default_factory=time.time)
 
 
@@ -63,13 +65,15 @@ class ShortTermMemory:
 
     # ---- sessions --------------------------------------------------------
     def create_session(self, topic: str = "New Chat", channel: str = "web", external_id: str | None = None,
-                       session_id: str | None = None) -> SessionState:
+                       session_id: str | None = None, project_id: str | None = None,
+                       model: str | None = None) -> SessionState:
         session_id = session_id or str(uuid.uuid4())
         with SessionLocal() as db:
             db.add(Chat(session_id=session_id, topic=topic, channel=channel, external_id=external_id,
-                        messages="[]", summary="", summarized_upto=0))
+                        project_id=project_id, model=model, messages="[]", summary="", summarized_upto=0))
             db.commit()
-        state = SessionState(session_id=session_id, topic=topic, channel=channel)
+        state = SessionState(session_id=session_id, topic=topic, channel=channel, project_id=project_id,
+                             model=model)
         self._cache[session_id] = state
         return state
 
@@ -89,6 +93,8 @@ class ShortTermMemory:
                     transcript=json.loads(chat.messages or "[]"),
                     summary=chat.summary or "",
                     summarized_upto=chat.summarized_upto or 0,
+                    project_id=chat.project_id,
+                    model=chat.model,
                 )
             self._cache[session_id] = state
         state.last_access = time.time()
@@ -104,11 +110,15 @@ class ShortTermMemory:
             chat.messages = json.dumps(state.transcript)
             chat.summary = state.summary
             chat.summarized_upto = state.summarized_upto
+            chat.project_id = state.project_id
+            chat.model = state.model
             db.commit()
 
-    def append_exchange(self, state: SessionState, user_text: str, reply: str, meta: dict | None = None) -> None:
-        """meta (token usage, sources) is stored with the reply for the UI; it never goes to the model."""
-        state.transcript.append({"role": "user", "content": user_text})
+    def append_exchange(self, state: SessionState, user_text: str, reply: str, meta: dict | None = None,
+                        user_meta: dict | None = None) -> None:
+        """meta (token usage, sources) is stored with the reply for the UI; it never goes to the model.
+        user_meta may hold the attachments list and a model_content (the text the model saw)."""
+        state.transcript.append({"role": "user", "content": user_text, **(user_meta or {})})
         state.transcript.append({"role": "assistant", "content": reply, **(meta or {})})
         self.save(state)
 
@@ -129,10 +139,85 @@ class ShortTermMemory:
             db.commit()
         return True
 
-    def list_sessions(self) -> list[dict]:
+    @staticmethod
+    def _summary_of(c: Chat) -> dict:
+        return {"topic": c.topic, "sessionId": c.session_id, "channel": c.channel, "projectId": c.project_id,
+                "model": c.model, "updatedAt": c.updated_at.isoformat() + "Z" if c.updated_at else None}
+
+    def list_sessions(self, project_id: str | None = None, limit: int | None = None) -> list[dict]:
+        query = select(Chat).order_by(Chat.updated_at.desc(), Chat.id.desc())
+        if project_id:
+            query = query.where(Chat.project_id == project_id)
+        if limit:
+            query = query.limit(limit)
         with SessionLocal() as db:
-            chats = db.scalars(select(Chat).order_by(Chat.updated_at.desc(), Chat.id.desc())).all()
-        return [{"topic": c.topic, "sessionId": c.session_id, "channel": c.channel} for c in chats]
+            chats = db.scalars(query).all()
+        return [self._summary_of(c) for c in chats]
+
+    def update_session(self, session_id: str, *, topic: str | None = None, project_id: str | None = None,
+                       clear_project: bool = False, model: str | None = None) -> dict | None:
+        with SessionLocal() as db:
+            chat = db.scalar(select(Chat).where(Chat.session_id == session_id))
+            if chat is None:
+                return None
+            if topic is not None:
+                chat.topic = topic.strip()[:255] or chat.topic
+            if clear_project:
+                chat.project_id = None
+            elif project_id is not None:
+                chat.project_id = project_id
+            if model is not None:
+                chat.model = model or None
+            db.commit()
+            summary = self._summary_of(chat)
+        cached = self._cache.get(session_id)
+        if cached:
+            cached.topic, cached.project_id, cached.model = summary["topic"], summary["projectId"], summary["model"]
+        return summary
+
+    def search(self, query: str, limit: int = 30) -> list[dict]:
+        """Chats whose title or messages contain the words of `query`, newest first, with a snippet."""
+        words = [w for w in query.lower().split() if w][:6]
+        if not words:
+            return []
+        cond = None
+        for w in words:
+            like = f"%{w}%"
+            term = func.lower(Chat.topic).like(like) | func.lower(Chat.messages).like(like)
+            cond = term if cond is None else cond & term
+        with SessionLocal() as db:
+            chats = db.scalars(select(Chat).where(cond).order_by(Chat.updated_at.desc()).limit(limit)).all()
+        results = []
+        for c in chats:
+            item = self._summary_of(c)
+            item["snippet"] = self._snippet(c, words)
+            results.append(item)
+        return results
+
+    @staticmethod
+    def _snippet(chat: Chat, words: list[str]) -> str:
+        for m in json.loads(chat.messages or "[]"):
+            content = m.get("content") or ""
+            pos = content.lower().find(words[0])
+            if pos >= 0:
+                start = max(0, pos - 60)
+                return ("..." if start else "") + content[start:pos + 100].replace("\n", " ").strip() + "..."
+        return ""
+
+    def exists(self, session_id: str) -> bool:
+        if session_id in self._cache:
+            return True
+        with SessionLocal() as db:
+            return db.scalar(select(Chat.id).where(Chat.session_id == session_id)) is not None
+
+    def detach_project(self, project_id: str) -> None:
+        with SessionLocal() as db:
+            for chat in db.scalars(select(Chat).where(Chat.project_id == project_id)).all():
+                chat.project_id = None
+            db.commit()
+        for state in self._cache.values():
+            if state.project_id == project_id:
+                state.project_id = None
 
     def latest_session_for(self, channel: str, external_id: str) -> str | None:
         with SessionLocal() as db:

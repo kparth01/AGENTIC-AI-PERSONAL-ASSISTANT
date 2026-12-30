@@ -74,6 +74,10 @@ class Settings:
     telegram_mode: str = field(default_factory=lambda: os.getenv("TELEGRAM_MODE", "auto").lower())
     public_base_url: str = field(default_factory=_public_base_url)
 
+    # Models offered in the web UI's model picker (comma separated). MAIN_MODEL is always included.
+    available_models: list[str] = field(default_factory=lambda: _list("AVAILABLE_MODELS"))
+    max_upload_mb: int = field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_MB", "10")))
+
     owner_name: str = field(default_factory=lambda: os.getenv("OWNER_NAME", "Parth"))
     owner_timezone: str = field(default_factory=lambda: os.getenv("OWNER_TIMEZONE", "Asia/Singapore"))
 
@@ -83,6 +87,12 @@ class Settings:
         if not self.small_model:
             self.small_model = "claude-haiku-5-5" if self.llm_provider == "anthropic" else (
                 "gpt-4.1-nano" if self.main_model.startswith("gpt-") else self.main_model)
+        if not self.available_models:
+            self.available_models = {
+                "anthropic": ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+                "openai": ["gpt-4.1-mini", "gpt-4.1", "gpt-5-mini", "gpt-5"],
+            }.get(self.llm_provider, [])
+        self.available_models = list(dict.fromkeys([self.main_model, *self.available_models]))
         # Railway hands out postgres:// or postgresql://; SQLAlchemy 2.1 maps a bare postgresql://
         # to psycopg 3, so name the installed psycopg2 driver explicitly.
         for prefix in ("postgres://", "postgresql://"):

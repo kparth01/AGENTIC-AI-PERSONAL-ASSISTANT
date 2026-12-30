@@ -22,7 +22,14 @@ def to_openai_messages(system: str, messages: list[dict]) -> list[dict]:
             ]})
             pending_images = []
         if role == "user":
-            out.append({"role": "user", "content": msg["content"]})
+            if msg.get("images"):
+                out.append({"role": "user", "content": [
+                    {"type": "text", "text": msg["content"]},
+                    *[{"type": "image_url", "image_url": {"url": f"data:{i['mime']};base64,{i['data']}"}}
+                      for i in msg["images"]],
+                ]})
+            else:
+                out.append({"role": "user", "content": msg["content"]})
         elif role == "assistant":
             entry: dict = {"role": "assistant", "content": msg.get("content") or ""}
             if msg.get("tool_calls"):

@@ -38,7 +38,14 @@ def to_anthropic_messages(messages: list[dict]) -> list[dict]:
     for msg in messages:
         role = msg["role"]
         if role == "user":
-            out.append({"role": "user", "content": msg["content"]})
+            if msg.get("images"):
+                out.append({"role": "user", "content": [
+                    *[{"type": "image", "source": {"type": "base64", "media_type": i["mime"], "data": i["data"]}}
+                      for i in msg["images"]],
+                    {"type": "text", "text": msg["content"]},
+                ]})
+            else:
+                out.append({"role": "user", "content": msg["content"]})
         elif role == "assistant":
             if msg.get("raw") is not None:
                 # Replay Claude's own blocks (thinking, text, tool_use) unchanged.

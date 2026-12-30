@@ -93,7 +93,8 @@ def test_chat_stream_sse(monkeypatch):
         with c.stream("POST", "/chat/stream", json={"role": "user", "content": "hi", "sessionId": sid}) as r:
             assert r.headers["content-type"].startswith("text/event-stream")
             events = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
-        assert events[0] == {"type": "text", "delta": "ok"}
+        assert events[0] == {"type": "session", "sessionId": sid}
+        assert events[1] == {"type": "text", "delta": "ok"}
         done = events[-1]
         assert done["type"] == "done" and done["reply"] == "ok" and done["usage"]["total_tokens"] >= 100
         msgs = c.post("/chat-history-messages", json={"content": "", "sessionId": sid}).json()["messages"]

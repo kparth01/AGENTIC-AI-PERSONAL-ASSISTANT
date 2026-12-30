@@ -63,6 +63,22 @@ Memory:
 """
 
 
+TOOL_GROUPS = {"web_search": "web", "web_fetch": "web"}
+
+
+def tool_group(name: str) -> str:
+    """Tool groups the UI can switch off per message."""
+    return "browser" if name.startswith("browser_") else TOOL_GROUPS.get(name, name)
+
+
+@dataclass
+class TurnOptions:
+    model: str
+    attachments: list = field(default_factory=list)
+    disabled_tools: set = field(default_factory=set)
+    model_content: str = ""
+
+
 @dataclass
 class TurnResult:
     reply: str
@@ -120,8 +136,12 @@ def status_text(name: str, args: dict) -> str:
 
 class Agent:
     def __init__(self, settings: Settings, llm: LLMClient, tools: ToolRegistry,
-                 short_term: ShortTermMemory, long_term: LongTermMemory):
+                 short_term: ShortTermMemory, long_term: LongTermMemory, ui_settings=None, projects=None,
+                 attachments=None):
         self.settings = settings
+        self.ui_settings = ui_settings  # library.UISettings (web UI overrides), optional
+        self.projects = projects  # library.Projects, optional
+        self.attachments = attachments  # library.Attachments, optional
         self.llm = llm
         self.tools = tools
         self.short_term = short_term
@@ -129,30 +149,76 @@ class Agent:
         self.spec = get_spec(settings.main_model)
         self.small_spec = get_spec(settings.small_model)
         self.context = ContextManager(self.spec, settings.context_max_input_tokens)
+        self._contexts: dict[str, ContextManager] = {settings.main_model: self.context}
         self.system_prompt = build_system_prompt(settings.owner_name)
         self._locks: dict[str, asyncio.Lock] = {}
         self._background: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------------
-    async def run_turn(self, session_id: str, user_text: str, channel: str = "web") -> TurnResult:
+    # ---- per-turn configuration -------------------------------------------
+    def _ui(self, key: str) -> str:
+        return self.ui_settings.get(key) if self.ui_settings else ""
+
+    def default_model(self) -> str:
+        chosen = self._ui("default_model")
+        return chosen if chosen in self.settings.available_models else self.settings.main_model
+
+    def resolve_model(self, requested: str | None, state: SessionState) -> str:
+        for candidate in (requested, state.model):
+            if candidate and candidate in self.settings.available_models:
+                return candidate
+        return self.default_model()
+
+    def context_for(self, model: str) -> ContextManager:
+        if model not in self._contexts:
+            self._contexts[model] = ContextManager(get_spec(model), self.settings.context_max_input_tokens)
+        return self._contexts[model]
+
+    def system_prompt_for(self, state: SessionState) -> str:
+        owner = self._ui("owner_name") or self.settings.owner_name
+        prompt = build_system_prompt(owner) if owner != self.settings.owner_name else self.system_prompt
+        custom = self._ui("custom_instructions")
+        if custom:
+            prompt += f"\nStanding instructions from {owner} (follow them unless asked otherwise):\n{custom}\n"
+        project = self.projects.get(state.project_id) if self.projects and state.project_id else None
+        if project:
+            prompt += f"\nThis chat is in {owner}'s project \"{project['name']}\"."
+            if project["instructions"]:
+                prompt += f" Project instructions:\n{project['instructions']}\n"
+            else:
+                prompt += "\n"
+        return prompt
+
+    async def run_turn(self, session_id: str, user_text: str, channel: str = "web", **options) -> TurnResult:
         """Non-streaming wrapper around stream_turn."""
         result: TurnResult | None = None
-        async for event in self.stream_turn(session_id, user_text, channel):
+        async for event in self.stream_turn(session_id, user_text, channel, **options):
             if event["type"] == "done":
                 result = event["result"]
         assert result is not None
         return result
 
-    async def stream_turn(self, session_id: str, user_text: str, channel: str = "web") -> AsyncIterator[dict]:
-        """Yields {"type": "status" | "text" | "reset" | "done", ...}. "done" carries the TurnResult."""
+    async def stream_turn(self, session_id: str, user_text: str, channel: str = "web", *,
+                          model: str | None = None, attachment_ids: list[str] | None = None,
+                          disabled_tools: list[str] | None = None) -> AsyncIterator[dict]:
+        """Yields {"type": "status" | "text" | "reset" | "done", ...}. "done" carries the TurnResult.
+        model: one of settings.available_models (remembered for the chat); attachment_ids: uploaded files;
+        disabled_tools: tool groups switched off for this turn ("web", "browser")."""
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         async with lock:  # one turn at a time per chat
             state = self.short_term.load(session_id, channel=channel)
+            if model and model in self.settings.available_models and model != state.model:
+                state.model = model
+                self.short_term.save(state)
+            turn = TurnOptions(model=self.resolve_model(model, state),
+                               attachments=self.attachments.get_many(attachment_ids or [])
+                               if self.attachments else [],
+                               disabled_tools=set(disabled_tools or []))
             usage = Usage()
             result: TurnResult | None = None
             error = "Something went wrong on my side while answering. Please try again."
             try:
-                async for event in self._run(state, user_text, channel, usage):
+                async for event in self._run(state, user_text, channel, usage, turn):
                     if event["type"] == "result":
                         result = event["result"]
                     else:
@@ -173,33 +239,56 @@ class Agent:
             transcript_reply = result.reply
             if result.images:
                 transcript_reply += f"\n\n[{len(result.images)} screenshot(s) sent]"
+            user_meta = {}
+            if turn.attachments:
+                user_meta["attachments"] = [{"id": a.attachment_id, "name": a.name, "kind": a.kind}
+                                            for a in turn.attachments]
+                user_meta["model_content"] = turn.model_content
             self.short_term.append_exchange(state, user_text, transcript_reply,
-                                            meta={"usage": usage.to_dict(), "sources": result.sources})
+                                            meta={"usage": usage.to_dict(), "sources": result.sources,
+                                                  "model": turn.model},
+                                            user_meta=user_meta)
             logger.info("Turn done: %s model calls, %s in / %s out tokens, %s sources", usage.model_calls,
                         usage.input_tokens, usage.output_tokens, len(result.sources))
             if self.settings.memory_auto_extract:
                 self._spawn(self._extract_memories(session_id, user_text, result.reply))
             yield {"type": "done", "result": result}
 
-    async def _run(self, state: SessionState, user_text: str, channel: str, usage: Usage) -> AsyncIterator[dict]:
-        tool_specs = self.tools.specs()
-        budget = self.context.budget(self.system_prompt, tool_specs)
+    async def _run(self, state: SessionState, user_text: str, channel: str, usage: Usage,
+                   turn: "TurnOptions | None" = None) -> AsyncIterator[dict]:
+        turn = turn or TurnOptions(model=self.resolve_model(None, state))
+        model = turn.model
+        spec = get_spec(model)
+        context = self.context_for(model)
+        system_prompt = self.system_prompt_for(state)
+        tool_specs = [t for t in self.tools.specs() if tool_group(t["name"]) not in turn.disabled_tools]
+        budget = context.budget(system_prompt, tool_specs)
 
         async def summarize(old, folded, cap):
             return await self._summarize(old, folded, cap, usage)
 
-        recent, summary, upto = await self.context.fit_history(
-            state.transcript, state.summary, state.summarized_upto, budget, summarize)
+        # Past user turns that carried files are replayed with the file text the model saw.
+        model_view = [{**m, "content": m["model_content"]} if m.get("model_content") else m
+                      for m in state.transcript]
+        recent, summary, upto = await context.fit_history(
+            model_view, state.summary, state.summarized_upto, budget, summarize)
         if upto != state.summarized_upto:
             state.summary, state.summarized_upto = summary, upto
             self.short_term.save(state)
 
-        memories = self.long_term.relevant(user_text, budget.memory, self.context.estimate)
+        memories = self.long_term.relevant(user_text, budget.memory, context.estimate)
+        turn.model_content = self._with_attachments(user_text, turn.attachments, budget.turn_workspace // 2,
+                                                    context, spec.vision)
         notes = self.short_term.notes(state.session_id)
         # Only role and text go to the model; stored usage / sources stay out of the context.
         messages: list[dict] = [{"role": m["role"], "content": m.get("content") or ""} for m in recent]
-        messages.append({"role": "user", "content": self._compose_user_turn(user_text, channel, memories,
-                                                                            summary, notes)})
+        user_msg: dict = {"role": "user", "content": self._compose_user_turn(turn.model_content, channel, memories,
+                                                                             summary, notes)}
+        if spec.vision:
+            images = [{"mime": a.mime, "data": a.data} for a in turn.attachments if a.kind == "image"]
+            if images:
+                user_msg["images"] = images
+        messages.append(user_msg)
 
         ctx = ToolContext(session_id=state.session_id, channel=channel)
         tools_used: list[str] = []
@@ -208,12 +297,12 @@ class Agent:
         reply = ""
 
         for step in range(self.settings.max_agent_steps):
-            estimated = budget.fixed + self.context.estimate_messages(messages)
+            estimated = budget.fixed + context.estimate_messages(messages)
             resp = None
             streamed = False
-            async for ev in self.llm.stream(model=self.settings.main_model, system=self.system_prompt,
+            async for ev in self.llm.stream(model=model, system=system_prompt,
                                             messages=messages, tools=tool_specs,
-                                            max_tokens=self.spec.max_output):
+                                            max_tokens=spec.max_output):
                 if ev.type == "text" and ev.text:
                     streamed = True
                     yield {"type": "text", "delta": ev.text}
@@ -224,7 +313,7 @@ class Agent:
                 elif ev.type == "final":
                     resp = ev.response
             assert resp is not None
-            self.context.observe(estimated, resp.input_tokens)
+            context.observe(estimated, resp.input_tokens)
             usage.add(resp)
 
             if not resp.tool_calls:
@@ -247,16 +336,16 @@ class Agent:
             for tc, out, sub in zip(resp.tool_calls, outputs, subs):
                 tools_used.append(tc.name)
                 logger.info("tool %s -> %s", tc.name, "error" if out.is_error else "ok")
-                clipped = self.context.clip_tool_result(out.text, budget)
-                self._account(tc.name, clipped, out.is_error, sub.sources, usage)
+                clipped = context.clip_tool_result(out.text, budget)
+                self._account(tc.name, clipped, out.is_error, sub.sources, usage, context)
                 found_sources.extend(sub.sources)
                 messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name,
                                  "content": clipped,
-                                 "images": out.images if self.spec.vision else [],
+                                 "images": out.images if spec.vision else [],
                                  "is_error": out.is_error})
 
             # Out of steps or out of room for this turn: ask for an answer with what we have.
-            turn_tokens = self.context.estimate_messages(messages[turn_start:])
+            turn_tokens = context.estimate_messages(messages[turn_start:])
             if step == self.settings.max_agent_steps - 2 or turn_tokens > budget.turn_workspace:
                 messages[-1]["content"] += ("\n\n[Harness note: the step or context budget for this task is "
                                             "nearly used up. Don't call more tools; answer now with what you "
@@ -268,9 +357,10 @@ class Agent:
             reply=reply or "(no reply)", topic=state.topic, images=ctx.images, tools_used=tools_used,
             sources=collect_references(found_sources), usage=usage)}
 
-    def _account(self, tool: str, text: str, is_error: bool, sources: list[dict], usage: Usage) -> None:
+    def _account(self, tool: str, text: str, is_error: bool, sources: list[dict], usage: Usage,
+                 context: ContextManager | None = None) -> None:
         """Attribute the tokens a web tool added to the context (they are billed as input on later calls)."""
-        tokens = self.context.estimate(text)
+        tokens = (context or self.context).estimate(text)
         if tool == "web_search":
             usage.web_searches += 1
             usage.search_result_tokens += tokens
@@ -282,6 +372,27 @@ class Agent:
             usage.pages_read += len(read)
             for s in read:
                 s["tokens"] = tokens // len(read)
+
+    @staticmethod
+    def _with_attachments(user_text: str, attachments: list, token_budget: int, context: ContextManager,
+                          vision: bool) -> str:
+        """The user's text plus the text of their files, clipped to share token_budget."""
+        if not attachments:
+            return user_text
+        parts = [user_text]
+        texts = [a for a in attachments if a.kind == "text"]
+        share = max(500, token_budget // max(1, len(texts)))
+        for a in attachments:
+            if a.kind == "image":
+                note = "attached below" if vision else "attached, but this model can't view images"
+                parts.append(f"[Image {a.name}: {note}]")
+                continue
+            body = a.text
+            if context.estimate(body) > share:
+                keep = int(len(body) * share / max(1, context.estimate(body)))
+                body = body[:keep] + f"\n[... file clipped: showing about {share} tokens of it]"
+            parts.append(f'<file name="{a.name}">\n{body}\n</file>')
+        return "\n\n".join(parts)
 
     def _compose_user_turn(self, user_text: str, channel: str, memories, summary: str,
                            notes: dict[str, str]) -> str:

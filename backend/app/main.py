@@ -1,6 +1,8 @@
 """FastAPI entry point: the web UI's API (same routes as JARVIS) plus Telegram and memory routes."""
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import re
@@ -16,6 +18,8 @@ from .config import settings
 from .db import init_db
 from .harness.agent import Agent
 from .harness.memory import LongTermMemory, ShortTermMemory
+from .harness.model_registry import get_spec
+from .library import AttachmentError, Attachments, Projects, UISettings
 from .llm import make_llm
 from .telegram_bot import TelegramBot
 from .tools.basic import make_basic_tools
@@ -61,7 +65,9 @@ def build_agent() -> tuple[Agent, BrowserManager | None]:
     if settings.browser_enabled:
         browser = BrowserManager(settings.browser_idle_seconds, settings.browser_allow_private_hosts)
         tools.extend(make_browser_tools(browser))
-    return Agent(settings, make_llm(settings), tools, short_term, long_term), browser
+    ui_settings = UISettings({"owner_name": settings.owner_name, "default_model": settings.main_model})
+    return Agent(settings, make_llm(settings), tools, short_term, long_term, ui_settings=ui_settings,
+                 projects=Projects(), attachments=Attachments(settings.max_upload_mb * 1024 * 1024)), browser
 
 
 @asynccontextmanager
@@ -104,10 +110,49 @@ class UserMessage(BaseModel):
     content: str = ""
     timestamp: float | None = None
     session_id: str | None = Field(None, alias="sessionId")
+    model: str | None = None
+    project_id: str | None = Field(None, alias="projectId")
+    attachments: list[str] = Field(default_factory=list)
+    disabled_tools: list[str] = Field(default_factory=list, alias="disabledTools")
 
 
 class DeleteChatRequest(BaseModel):
     chat_id: str
+
+
+class NewChatIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    project_id: str | None = Field(None, alias="projectId")
+    model: str | None = None
+
+
+class ChatPatch(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    topic: str | None = None
+    project_id: str | None = Field(None, alias="projectId")  # "" moves the chat out of its project
+    model: str | None = None
+
+
+class ProjectIn(BaseModel):
+    name: str
+    instructions: str = ""
+
+
+class ProjectPatch(BaseModel):
+    name: str | None = None
+    instructions: str | None = None
+
+
+class SettingsIn(BaseModel):
+    owner_name: str | None = None
+    custom_instructions: str | None = None
+    default_model: str | None = None
+
+
+class AttachmentIn(BaseModel):
+    name: str
+    mime: str = ""
+    data: str  # base64
 
 
 class MemoryIn(BaseModel):
@@ -152,17 +197,29 @@ def result_payload(result, session_id: str) -> dict:
 
 
 def _session_for(message: UserMessage, request: Request) -> tuple[Agent, str]:
-    if not message.content.strip():
+    if not message.content.strip() and not message.attachments:
         raise HTTPException(status_code=400, detail="Empty message")
     agent = agent_of(request)
-    return agent, message.session_id or agent.short_term.create_session().session_id
+    if message.project_id and not agent.projects.get(message.project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    return agent, message.session_id or agent.short_term.create_session(
+        project_id=message.project_id, model=message.model).session_id
+
+
+def _turn_options(message: UserMessage) -> dict:
+    return {"model": message.model, "attachment_ids": message.attachments[:10],
+            "disabled_tools": message.disabled_tools}
+
+
+def _text_of(message: UserMessage) -> str:
+    return message.content.strip() or "Please look at the attached file(s)."
 
 
 @app.post("/chat", dependencies=[Depends(require_key)])
 async def chat(message: UserMessage, request: Request):
     """Whole reply at once (kept for scripts and the old UI)."""
     agent, session_id = _session_for(message, request)
-    result = await agent.run_turn(session_id, message.content, channel="web")
+    result = await agent.run_turn(session_id, _text_of(message), channel="web", **_turn_options(message))
     return result_payload(result, session_id)
 
 
@@ -172,7 +229,9 @@ async def chat_stream(message: UserMessage, request: Request):
     agent, session_id = _session_for(message, request)
 
     async def events():
-        async for event in agent.stream_turn(session_id, message.content, channel="web"):
+        yield f"data: {json.dumps({'type': 'session', 'sessionId': session_id})}\n\n"
+        async for event in agent.stream_turn(session_id, _text_of(message), channel="web",
+                                             **_turn_options(message)):
             if event["type"] == "done":
                 payload = {"type": "done", **result_payload(event["result"], session_id)}
                 if event.get("failed"):
@@ -223,6 +282,121 @@ async def chat_history_messages(message: UserMessage, request: Request):
     return {"topic": state.topic, "messages": state.transcript, "sessionId": state.session_id}
 
 
+# ---- chats, projects, search (v6 UI) ----------------------------------------------------
+@app.get("/chats", dependencies=[Depends(require_key)])
+async def list_chats(request: Request, project_id: str | None = None, limit: int = 200):
+    return {"chats": agent_of(request).short_term.list_sessions(project_id=project_id, limit=min(limit, 500))}
+
+
+@app.post("/chats", dependencies=[Depends(require_key)])
+async def create_chat(body: NewChatIn, request: Request):
+    agent = agent_of(request)
+    if body.project_id and not agent.projects.get(body.project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    model = body.model if body.model in settings.available_models else None
+    state = agent.short_term.create_session(project_id=body.project_id, model=model)
+    return {"sessionId": state.session_id, "topic": state.topic, "projectId": state.project_id, "model": model}
+
+
+@app.get("/chats/search", dependencies=[Depends(require_key)])
+async def search_chats(q: str, request: Request):
+    return {"results": agent_of(request).short_term.search(q)}
+
+
+@app.get("/chats/{session_id}", dependencies=[Depends(require_key)])
+async def get_chat(session_id: str, request: Request):
+    agent = agent_of(request)
+    if not agent.short_term.exists(session_id):
+        raise HTTPException(status_code=404, detail="Chat not found")
+    state = agent.short_term.load(session_id)
+    messages = [{k: v for k, v in m.items() if k != "model_content"} for m in state.transcript]
+    return {"sessionId": state.session_id, "topic": state.topic, "projectId": state.project_id,
+            "model": state.model, "channel": state.channel, "messages": messages}
+
+
+@app.patch("/chats/{session_id}", dependencies=[Depends(require_key)])
+async def patch_chat(session_id: str, body: ChatPatch, request: Request):
+    agent = agent_of(request)
+    if body.project_id and not agent.projects.get(body.project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    if body.model and body.model not in settings.available_models:
+        raise HTTPException(status_code=400, detail="Unknown model")
+    updated = agent.short_term.update_session(session_id, topic=body.topic, project_id=body.project_id or None,
+                                              clear_project=body.project_id == "", model=body.model)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return updated
+
+
+@app.delete("/chats/{session_id}", dependencies=[Depends(require_key)])
+async def remove_chat(session_id: str, request: Request):
+    return await delete_chat(DeleteChatRequest(chat_id=session_id), request)
+
+
+@app.get("/projects", dependencies=[Depends(require_key)])
+async def list_projects(request: Request):
+    return {"projects": agent_of(request).projects.list()}
+
+
+@app.post("/projects", dependencies=[Depends(require_key)])
+async def create_project(body: ProjectIn, request: Request):
+    return agent_of(request).projects.create(body.name, body.instructions)
+
+
+@app.patch("/projects/{project_id}", dependencies=[Depends(require_key)])
+async def patch_project(project_id: str, body: ProjectPatch, request: Request):
+    updated = agent_of(request).projects.update(project_id, body.name, body.instructions)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Project not found")
+    return updated
+
+
+@app.delete("/projects/{project_id}", dependencies=[Depends(require_key)])
+async def delete_project(project_id: str, request: Request):
+    """Deletes the project; its chats are kept and move to the main chat list."""
+    agent = agent_of(request)
+    if not agent.projects.delete(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+    agent.short_term.detach_project(project_id)
+    return {"deleted": True}
+
+
+# ---- models, settings, attachments ------------------------------------------------------
+def _model_info(model: str) -> dict:
+    spec = get_spec(model)
+    return {"id": model, "contextWindow": spec.context_window, "vision": spec.vision}
+
+
+@app.get("/models", dependencies=[Depends(require_key)])
+async def list_models(request: Request):
+    return {"provider": settings.llm_provider, "default": agent_of(request).default_model(),
+            "models": [_model_info(m) for m in settings.available_models]}
+
+
+@app.get("/settings", dependencies=[Depends(require_key)])
+async def get_settings(request: Request):
+    return agent_of(request).ui_settings.all()
+
+
+@app.put("/settings", dependencies=[Depends(require_key)])
+async def put_settings(body: SettingsIn, request: Request):
+    if body.default_model and body.default_model not in settings.available_models:
+        raise HTTPException(status_code=400, detail="Unknown model")
+    return agent_of(request).ui_settings.update(body.model_dump())
+
+
+@app.post("/attachments", dependencies=[Depends(require_key)])
+async def upload_attachment(body: AttachmentIn, request: Request):
+    try:
+        data = base64.b64decode(body.data.split(",", 1)[-1], validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=400, detail="The file data isn't valid base64") from None
+    try:
+        return agent_of(request).attachments.add(body.name, body.mime, data)
+    except AttachmentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
 # ---- permanent memory -------------------------------------------------------------
 @app.get("/memories", dependencies=[Depends(require_key)])
 async def list_memories(request: Request):
@@ -247,7 +421,8 @@ async def delete_memory(memory_id: int, request: Request):
 @app.get("/status", dependencies=[Depends(require_key)])
 async def status(request: Request):
     agent = agent_of(request)
-    return {"provider": settings.llm_provider, "model": settings.main_model, "small_model": settings.small_model,
+    return {"provider": settings.llm_provider, "model": agent.default_model(), "small_model": settings.small_model,
+            "models": settings.available_models, "owner": agent.ui_settings.get("owner_name"),
             "context_window": agent.spec.context_window, "input_ceiling": settings.context_max_input_tokens,
             "tools": agent.tools.names(), "telegram": request.app.state.telegram.mode()
             if request.app.state.telegram.enabled else "off"}

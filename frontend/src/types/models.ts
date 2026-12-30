@@ -1,13 +1,21 @@
 export type Role = 'user' | 'assistant' | 'system'
 
+export interface AttachmentRef {
+  id: string
+  name: string
+  kind: 'text' | 'image'
+}
+
 export interface Message {
   role: Role
   content: string
-  timestamp: number
-  sessionId?: string
+  timestamp?: number
   images?: string[]
   sources?: Source[]
   usage?: Usage
+  model?: string
+  attachments?: AttachmentRef[]
+  failed?: boolean
 }
 
 export interface Source {
@@ -30,18 +38,51 @@ export interface Usage {
   total_tokens: number
 }
 
-export interface ChatResponse {
-  reply: string,
-  topic: string,
-  images?: string[]
+export interface ChatSummary {
+  sessionId: string
+  topic: string | null
+  channel: string
+  projectId: string | null
+  model: string | null
+  updatedAt: string | null
+  snippet?: string
 }
 
-export interface ChatHistory {
-  topics: []
+export interface ChatDetail extends ChatSummary {
+  messages: Message[]
 }
 
-export interface ChatMsgHistory {
-  topic: string,
-  messages: []
-  session_id: string
+export interface Project {
+  projectId: string
+  name: string
+  instructions: string
+  createdAt: string | null
+}
+
+export interface ModelInfo {
+  id: string
+  contextWindow: number
+  vision: boolean
+}
+
+export interface AppSettings {
+  owner_name: string
+  custom_instructions: string
+  default_model: string
+}
+
+export interface Attachment {
+  id: string
+  name: string
+  kind: 'text' | 'image'
+  mime: string
+  size: number
+  chars: number
+}
+
+export interface Memory {
+  id: number
+  content: string
+  category: string
+  importance: number
 }
