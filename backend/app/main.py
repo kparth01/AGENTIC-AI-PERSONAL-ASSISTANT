@@ -24,6 +24,9 @@ from .tools.registry import ToolRegistry
 from .tools.web import make_web_tools
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+# httpx logs every request URL at INFO, and Telegram's URLs carry the bot token.
+for noisy in ("httpx", "httpcore"):
+    logging.getLogger(noisy).setLevel(logging.WARNING)
 logger = logging.getLogger("assistant")
 
 
