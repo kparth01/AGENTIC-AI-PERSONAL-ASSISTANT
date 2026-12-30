@@ -12,7 +12,7 @@ import logging
 import time
 
 from .registry import Tool, ToolContext, ToolOutput, schema
-from .web import check_url
+from .web import blocked_message, check_url, detect_block, is_blocked, mark_blocked
 
 logger = logging.getLogger(__name__)
 
@@ -144,14 +144,22 @@ def _format_snapshot(snap: dict) -> str:
 
 
 def make_browser_tools(manager: BrowserManager) -> list[Tool]:
-    async def snapshot(page, ctx: ToolContext | None = None) -> str:
+    async def snapshot(page, ctx: ToolContext | None = None, session_id: str | None = None) -> str | ToolOutput:
         await page.wait_for_load_state("domcontentloaded")
         snap = await page.evaluate(SNAPSHOT_JS)
+        reason = detect_block(200, snap.get("title", ""), snap.get("text", ""))
+        if reason:  # a CAPTCHA / bot wall is neither content nor a source
+            sid = session_id or (ctx.session_id if ctx else None)
+            if sid:
+                mark_blocked(sid, snap.get("url", ""))
+            return ToolOutput(blocked_message(snap.get("url", ""), reason), is_error=True)
         if ctx is not None:  # a page reached by navigating counts as a source read
             ctx.add_source("browser", snap.get("url", ""), snap.get("title", ""))
         return _format_snapshot(snap)
 
-    async def browser_open(ctx: ToolContext, url: str) -> str:
+    async def browser_open(ctx: ToolContext, url: str) -> str | ToolOutput:
+        if is_blocked(ctx.session_id, url):
+            return ToolOutput(blocked_message(url, "it already blocked this chat with a bot check"), is_error=True)
         url = await asyncio.to_thread(check_url, url, manager.allow_private)
         page = await manager.page(ctx.session_id)
         await page.goto(url, wait_until="domcontentloaded", timeout=30_000)
@@ -220,9 +228,11 @@ def make_browser_tools(manager: BrowserManager) -> list[Tool]:
 
     id_param = {"element_id": {"type": "integer", "description": "Number shown in [brackets] in the last page view"}}
     return [
-        Tool("browser_open", "Open a URL in a real headless Chrome browser and return the page text and its "
-             "numbered interactive elements. Use for JavaScript-heavy sites, multi-step tasks, forms. "
-             "For PDFs use web_fetch.",
+        Tool("browser_open", "Open a URL in a headless Chrome browser and return the page text and its numbered "
+             "interactive elements. Only for tasks that need interaction (filling a form, clicking through a "
+             "multi-step flow, a screenshot) or when the owner asks for the browser. Not for looking things "
+             "up or reading pages: use web_search and web_fetch for that. Never use it to get around a "
+             "site that blocked web_fetch, and never try to solve a CAPTCHA.",
              schema({"url": {"type": "string"}}, ["url"]), browser_open),
         Tool("browser_read", "Re-read the current browser page.", schema(), browser_read),
         Tool("browser_click", "Click an element on the current page by its number.",

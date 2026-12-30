@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
 
-from .registry import Tool, ToolContext, schema
+from .registry import Tool, ToolContext, ToolOutput, schema
 
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
 
@@ -104,6 +104,59 @@ def pdf_to_text(data: bytes) -> tuple[str, str, int]:
     return title, text, len(reader.pages)
 
 
+# ---- bot checks and blocked sites ----------------------------------------------------------
+# Titles that only bot-check / block pages have.
+BLOCK_TITLES = re.compile(
+    r"just a moment|attention required|access denied|are you a (robot|human)|verify(ing)? you are (a )?human|"
+    r"security check|captcha|bot (check|detection)|request blocked|pardon our interruption|"
+    r"confirm you are (a )?human|please verify|human verification", re.I)
+# Phrases that give a block page away when the page is short or the status says so.
+BLOCK_PHRASES = re.compile(
+    r"confirm (that )?you are (a )?human|verify (that )?you are (a )?human|are you a robot|not a robot|"
+    r"captcha|unusual traffic|automated (queries|requests|access)|enable javascript and cookies to continue|"
+    r"checking your browser|access to this page has been denied|request (was )?blocked|bot protection", re.I)
+BLOCK_STATUSES = {401, 403, 429, 503}
+
+
+def detect_block(status: int, title: str, text: str) -> str | None:
+    """Return why a fetched page looks like a CAPTCHA / bot wall, or None if it looks like real content."""
+    title = (title or "").strip()
+    if BLOCK_TITLES.search(title):
+        return f'bot check page ("{title[:80]}")'
+    sample = (text or "")[:4000]
+    if BLOCK_PHRASES.search(sample) and (status in BLOCK_STATUSES or len((text or "").strip()) < 2500):
+        return "bot check / CAPTCHA page"
+    if status == 429:
+        return "rate limited (HTTP 429)"
+    return None
+
+
+_BLOCKED: dict[str, set[str]] = {}
+
+
+def host_of(url: str) -> str:
+    host = (urlparse(url).hostname or "").lower()
+    return host[4:] if host.startswith("www.") else host
+
+
+def mark_blocked(session_id: str, url: str) -> None:
+    if len(_BLOCKED) > 500:
+        _BLOCKED.clear()
+    _BLOCKED.setdefault(session_id, set()).add(host_of(url))
+
+
+def is_blocked(session_id: str, url: str) -> bool:
+    return host_of(url) in _BLOCKED.get(session_id, set())
+
+
+def blocked_message(url: str, reason: str) -> str:
+    host = host_of(url)
+    return (f"{host} did not return its content: {reason}. Don't retry {host}, don't open it in the browser, "
+            "and never try to get past a CAPTCHA. Read another result from your search instead (official sites, "
+            "reputable news, Wikipedia, or a public API / RSS feed), or search again with different words. "
+            "This page is not a source.")
+
+
 async def download(url: str, allow_private: bool) -> tuple[str, int, str, bytes]:
     """GET with every redirect hop checked against private hosts. Returns (final url, status, type, body)."""
     async with httpx.AsyncClient(timeout=30, headers={"User-Agent": UA}) as client:
@@ -127,12 +180,14 @@ def make_web_tools(searxng_url: str = "", allow_private: bool = False) -> list[T
         results = await (_search_searxng(searxng_url, query) if searxng_url else _search_duckduckgo(query))
         results = results[: max(1, min(int(max_results), 10))]
         if not results:
-            return "No results. Try different words, or open a site with browser_open."
+            return "No results. Try different or fewer words, or a more specific site name in the query."
         for r in results:
             ctx.add_source("search", r["url"], r["title"])
         return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['snippet']}" for i, r in enumerate(results, 1))
 
-    async def web_fetch(ctx: ToolContext, url: str) -> str:
+    async def web_fetch(ctx: ToolContext, url: str) -> str | ToolOutput:
+        if is_blocked(ctx.session_id, url):
+            return ToolOutput(blocked_message(url, "it blocked an earlier request in this chat"), is_error=True)
         final_url, status, ctype, body = await download(url, allow_private)
         is_pdf = "pdf" in ctype.lower() or body[:5] == b"%PDF-"
         if is_pdf:
@@ -145,19 +200,29 @@ def make_web_tools(searxng_url: str = "", allow_private: bool = False) -> list[T
             title, text = html_title(raw), html_to_text(raw)
         else:
             title, text = "", raw
+        reason = detect_block(status, title, text)
+        if reason:
+            mark_blocked(ctx.session_id, url)
+            mark_blocked(ctx.session_id, final_url)
+            return ToolOutput(blocked_message(final_url, reason), is_error=True)
         if status >= 400:
-            return f"URL: {final_url}\nStatus: {status} (the page could not be read)\n\n{text[:2000]}"
+            return ToolOutput(f"URL: {final_url}\nStatus: {status}: the page could not be read. Try another "
+                              f"result instead.\n\n{text[:1000]}", is_error=True)
+        if not text.strip():
+            return ToolOutput(f"{final_url} returned no readable text (it may need JavaScript). Try another "
+                              "result first; use the browser only if this exact page is essential.", is_error=True)
         ctx.add_source("web", final_url, title)
         return f"Title: {title}\nURL: {final_url}\nStatus: {status}\n\n{text}"
 
     return [
-        Tool("web_search", "Search the web and get back a list of links (title, URL, snippet). Use it to find "
-             "pages for current events, prices, docs, or facts you are not sure of; then read the best "
-             "results with web_fetch. Snippets alone are often not enough to answer.",
+        Tool("web_search", "Search the web and get back a list of links (title, URL, snippet). The first step for "
+             "any lookup: news, releases, prices, schedules, docs, or facts you are not sure of. Then read the "
+             "best one to three results with web_fetch. Snippets alone are often not enough to answer.",
              schema({"query": {"type": "string"},
                      "max_results": {"type": "integer", "minimum": 1, "maximum": 10}}, ["query"]), web_search),
-        Tool("web_fetch", "Get the full text of a web page or a PDF from its URL (fast, no JavaScript). "
-             "Use it on links from web_search or that the owner sends. For pages that need JavaScript, "
-             "logins or clicks, use the browser tools instead.",
+        Tool("web_fetch", "Read a web page, PDF, JSON API or RSS/Atom feed by URL with a plain HTTP request (fast, "
+             "no JavaScript). Use it for all reading: links from web_search, links the owner sends, public APIs "
+             "and feeds. If a site blocks it or shows a bot check, move on to another result; don't switch "
+             "to the browser for that site.",
              schema({"url": {"type": "string"}}, ["url"]), web_fetch),
     ]

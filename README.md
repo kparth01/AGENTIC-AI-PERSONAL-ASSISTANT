@@ -36,6 +36,13 @@ Models: OpenAI by default (`gpt-4.1-mini` answers, `SMALL_MODEL` defaults to the
 - **Sources:** every reply lists the pages and PDFs actually read (web_fetch and browser pages), each with roughly how many tokens it added. If nothing was read, it lists the search results instead.
 - **Tokens:** every reply shows input tokens (and how many were cached), output tokens, the number of model calls (including chat titles and summaries), web searches with the tokens their results added, and pages read with their tokens. Web content is billed as input on each later model call; those calls are included in the input total. The same numbers are saved with each reply, so they show again after a reload. Automatic memory extraction runs after the reply, so its tokens appear in the logs only.
 
+### Lookups stay programmatic (v7)
+
+- Lookups go through `web_search` and then `web_fetch`. `web_fetch` makes plain HTTP requests and reads pages, PDFs, JSON APIs and RSS feeds.
+- The browser is only for tasks that need interaction (forms, multi-step flows, screenshots) or when you ask for it.
+- Pages that are bot checks or CAPTCHAs ("confirm you are human", Cloudflare "Just a moment", HTTP 429) are reported to the model as errors. They are never listed as sources.
+- Once a site blocks a chat, both `web_fetch` and the browser refuse that site for the rest of the chat. The model is told to read another search result instead. It never tries to get past a CAPTCHA.
+
 ## Browser (`backend/app/tools/browser.py`)
 
 A headless Chromium the agent drives step by step: `browser_open` returns the page text plus numbered interactive elements; then `browser_click`, `browser_type` (optionally press Enter), `browser_scroll`, `browser_find`, `browser_back`, `browser_screenshot` (sent to you on Telegram and in the UI) and `browser_close`. Each chat gets its own browser context. The browser starts on first use and stops after `BROWSER_IDLE_SECONDS` idle, so it uses no RAM while unused. Navigation to localhost, private IPs and `*.railway.internal` is blocked. The system prompt tells it not to enter passwords or payment details, or to submit anything on your behalf, without your go-ahead.
