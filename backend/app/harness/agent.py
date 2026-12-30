@@ -21,7 +21,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from ..config import Settings
-from ..llm.base import LLMClient, Usage
+from ..llm.base import LLMClient, LLMConfigError, Usage
 from ..tools.registry import ToolContext, ToolRegistry
 from .context import ContextManager
 from .memory import EXTRACT_PROMPT, LongTermMemory, ShortTermMemory, SessionState, parse_extraction
@@ -150,19 +150,21 @@ class Agent:
             state = self.short_term.load(session_id, channel=channel)
             usage = Usage()
             result: TurnResult | None = None
+            error = "Something went wrong on my side while answering. Please try again."
             try:
                 async for event in self._run(state, user_text, channel, usage):
                     if event["type"] == "result":
                         result = event["result"]
                     else:
                         yield event
+            except LLMConfigError as exc:
+                logger.error("LLM not configured: %s", exc)
+                error = str(exc)
             except Exception:
                 logger.exception("Turn failed for session %s", session_id)
-                result = None
             if result is None:  # don't save a failed exchange
-                yield {"type": "done", "result": TurnResult(
-                    reply="Something went wrong on my side while answering. Please try again.",
-                    topic=state.topic, usage=usage), "failed": True}
+                yield {"type": "done", "result": TurnResult(reply=error, topic=state.topic, usage=usage),
+                       "failed": True}
                 return
 
             if not state.topic or state.topic in {"New Chat", "Telegram"}:

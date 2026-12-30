@@ -32,7 +32,7 @@ def _public_base_url() -> str:
 @dataclass
 class Settings:
     # LLM provider: "anthropic" or "openai" (any OpenAI-compatible API, including Ollama's /v1).
-    llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "anthropic").lower())
+    llm_provider: str = field(default_factory=lambda: os.getenv("LLM_PROVIDER", "openai").lower())
     main_model: str = field(default_factory=lambda: os.getenv("MAIN_MODEL", ""))
     # Cheaper model for housekeeping: chat titles, context summaries, memory extraction.
     small_model: str = field(default_factory=lambda: os.getenv("SMALL_MODEL", ""))
@@ -81,7 +81,8 @@ class Settings:
         if not self.main_model:
             self.main_model = "claude-opus-5-5" if self.llm_provider == "anthropic" else "gpt-4.1-mini"
         if not self.small_model:
-            self.small_model = "claude-haiku-5-5" if self.llm_provider == "anthropic" else self.main_model
+            self.small_model = "claude-haiku-5-5" if self.llm_provider == "anthropic" else (
+                "gpt-4.1-nano" if self.main_model.startswith("gpt-") else self.main_model)
         # SQLAlchemy needs the explicit driver-less scheme; Railway hands out postgres:// on some plugins.
         if self.database_url.startswith("postgres://"):
             self.database_url = "postgresql://" + self.database_url[len("postgres://"):]

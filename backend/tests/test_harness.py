@@ -235,3 +235,14 @@ async def test_file_tools_stay_in_workspace(tmp_path):
     assert escaped.is_error and "workspace" in escaped.text
     calc = await reg.run("calculate", {"expression": "__import__('os')"}, ctx)
     assert calc.is_error
+
+
+async def test_missing_api_key_is_reported_not_crashing(monkeypatch):
+    from app.llm.openai_llm import OpenAILLM
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    llm = OpenAILLM()  # must not raise at startup
+    agent = make_agent(llm)
+    state = agent.short_term.create_session()
+    result = await agent.run_turn(state.session_id, "hello")
+    assert "OPENAI_API_KEY is not set" in result.reply

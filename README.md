@@ -9,7 +9,7 @@ Jarvis grown into an always-on personal assistant: chat from **Telegram** or the
                                   │           ├── scratchpad_write / scratchpad_read  (temporary)
                                   │           └── calculate, current_time, files (sandboxed)
                                   ▼
-                      Claude (default) or OpenAI / Ollama
+                      OpenAI (default) or Claude / Ollama
                                   │
                               PostgreSQL: chats, summaries, scratchpad, memories
 ```
@@ -26,7 +26,7 @@ One turn: **load memory → size the context → tool loop → save → learn.**
 | Permanent memory | `memory.py` · `LongTermMemory` | Durable facts shared by every chat and channel. Saved by the `remember` tool or extracted automatically after each turn (`MEMORY_AUTO_EXTRACT`). Duplicates are merged. Core memories (importance ≥ 4) plus the best keyword matches are added to every turn within the memory budget. |
 | Prompt stability | `agent.py` | The system prompt and tool list never change, so the cached prefix stays warm. Everything per-turn (time, memories, summary, notes) goes in a `<context>` block on the latest message. The transcript stores only what you typed. |
 
-Claude-specific details (`llm/anthropic_llm.py`): official `anthropic` SDK; within a turn, Claude's blocks (including thinking) are replayed unchanged and the history is append-only; prompt caching is on; `output_config.effort` comes from `ANTHROPIC_EFFORT`; the **server-side refusal fallback** (`fallbacks: "default"`) is on by default for Opus 5.5, Sonnet 5.5 and Fable. Turn it off with `ANTHROPIC_REFUSAL_FALLBACK=false`.
+Models: OpenAI by default (`gpt-4.1-mini` answers, `gpt-4.1-nano` does housekeeping), through `llm/openai_llm.py`, which also serves Ollama. Set `LLM_PROVIDER=anthropic` for Claude. Claude-specific details (`llm/anthropic_llm.py`): official `anthropic` SDK; within a turn, Claude's blocks (including thinking) are replayed unchanged and the history is append-only; prompt caching is on; `output_config.effort` comes from `ANTHROPIC_EFFORT`; the **server-side refusal fallback** (`fallbacks: "default"`) is on by default for Opus 5.5, Sonnet 5.5 and Fable. Turn it off with `ANTHROPIC_REFUSAL_FALLBACK=false`.
 
 ## Web search, web fetch, streaming, sources and tokens
 
@@ -51,7 +51,7 @@ Commands: `/new` (fresh chat; temporary memory reset), `/memories`, `/forget <n>
 ## Run locally (light on the Mac)
 
 ```bash
-cp .env.example .env              # add ANTHROPIC_API_KEY (or OpenAI / Ollama settings)
+cp .env.example .env              # add OPENAI_API_KEY (or Claude / Ollama settings)
 cd backend
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements-dev.txt
@@ -71,7 +71,7 @@ One project with three services, deployed from this repo:
 | Service | Source | Root directory | Variables |
 |---|---|---|---|
 | `Postgres` | Railway Postgres template | — | — |
-| `assistant-api` | this repo | `backend` | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `ANTHROPIC_API_KEY`, `APP_ACCESS_KEY`, `ALLOWED_ORIGINS=https://<ui domain>`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_WEBHOOK_SECRET` |
+| `assistant-api` | this repo | `backend` | `DATABASE_URL=${{Postgres.DATABASE_URL}}`, `LLM_PROVIDER=openai`, `OPENAI_API_KEY`, `APP_ACCESS_KEY`, `ALLOWED_ORIGINS=https://<ui domain>`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_ALLOWED_USER_IDS`, `TELEGRAM_WEBHOOK_SECRET` |
 | `assistant-ui` | this repo | `frontend` | `VITE_API_URL=https://<api domain>` (used at build time) |
 
 Generate a public domain for both app services. Each service's `railway.json` sets the Dockerfile build, the health check, a single replica (the agent keeps per-chat locks in memory) and watch paths, so a push only rebuilds what changed.

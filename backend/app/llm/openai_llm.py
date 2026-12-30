@@ -6,7 +6,7 @@ import os
 
 from openai import AsyncOpenAI
 
-from .base import LLMClient, LLMResponse, StreamEvent, ToolCall
+from .base import LLMClient, LLMConfigError, LLMResponse, StreamEvent, ToolCall
 
 
 def to_openai_messages(system: str, messages: list[dict]) -> list[dict]:
@@ -47,14 +47,29 @@ class OpenAILLM(LLMClient):
     provider = "openai"
 
     def __init__(self, base_url: str = ""):
-        kwargs = {}
-        if base_url:
-            kwargs["base_url"] = base_url
-            # Ollama ignores the key but the client insists on one.
-            kwargs["api_key"] = os.getenv("OPENAI_API_KEY") or "ollama"
-        self.client = AsyncOpenAI(**kwargs)
+        self.base_url = base_url
+        self._client: AsyncOpenAI | None = None
+    @property
+    def client(self) -> AsyncOpenAI:
+        """Created on first use, so the app starts (and reports it clearly) before a key is set."""
+        if self._client is None:
+            if self.base_url:
+                # Ollama ignores the key but the client insists on one.
+                self._client = AsyncOpenAI(base_url=self.base_url, api_key=os.getenv("OPENAI_API_KEY") or "ollama")
+            elif not os.getenv("OPENAI_API_KEY"):
+                raise LLMConfigError("OPENAI_API_KEY is not set on the server, so I can't answer yet.")
+            else:
+                self._client = AsyncOpenAI()
+        return self._client
+
+    @client.setter
+    def client(self, value: AsyncOpenAI) -> None:
+        self._client = value
+
+    @property
+    def max_tokens_param(self) -> str:
         # Ollama and most compatible servers only know the older parameter name.
-        self.max_tokens_param = "max_tokens" if base_url else "max_completion_tokens"
+        return "max_tokens" if self.base_url else "max_completion_tokens"
 
     def _request(self, model, system, messages, tools, max_tokens) -> dict:
         kwargs: dict = {"model": model, "messages": to_openai_messages(system, messages)}

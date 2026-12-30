@@ -15,6 +15,10 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, AsyncIterator
 
 
+class LLMConfigError(RuntimeError):
+    """The provider can't be called as configured (e.g. no API key). Shown to the owner as-is."""
+
+
 @dataclass
 class ToolCall:
     id: str

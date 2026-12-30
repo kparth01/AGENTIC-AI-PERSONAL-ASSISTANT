@@ -5,7 +5,9 @@ import logging
 
 import anthropic
 
-from .base import LLMClient, LLMResponse, StreamEvent, ToolCall
+import os
+
+from .base import LLMClient, LLMConfigError, LLMResponse, StreamEvent, ToolCall
 
 logger = logging.getLogger(__name__)
 
@@ -68,9 +70,21 @@ class AnthropicLLM(LLMClient):
     provider = "anthropic"
 
     def __init__(self, effort: str = "medium", refusal_fallback: bool = True):
-        self.client = anthropic.AsyncAnthropic()  # reads ANTHROPIC_API_KEY
+        self._client: anthropic.AsyncAnthropic | None = None
         self.effort = effort
         self.refusal_fallback = refusal_fallback
+
+    @property
+    def client(self) -> anthropic.AsyncAnthropic:
+        if self._client is None:
+            if not (os.getenv("ANTHROPIC_API_KEY") or os.getenv("ANTHROPIC_AUTH_TOKEN")):
+                raise LLMConfigError("ANTHROPIC_API_KEY is not set on the server, so I can't answer yet.")
+            self._client = anthropic.AsyncAnthropic()  # reads ANTHROPIC_API_KEY
+        return self._client
+
+    @client.setter
+    def client(self, value) -> None:
+        self._client = value
 
     def _request(self, model, system, messages, tools, max_tokens, streaming: bool) -> tuple[dict, bool]:
         kwargs: dict = {
