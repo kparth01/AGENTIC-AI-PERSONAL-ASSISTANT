@@ -19,6 +19,8 @@ def test_web_chat_flow(monkeypatch):
         sid = new["sessionId"]
         reply = c.post("/chat", json={"role": "user", "content": "hello", "sessionId": sid}).json()
         assert reply["reply"] == "ok" and reply["topic"] == "Test Chat Title"
+        assert reply["usage"]["model_calls"] == 2  # answer + chat title
+        assert reply["sources"] == []
         history = c.get("/chat-history").json()["history"]
         assert history[0]["sessionId"] == sid
         msgs = c.post("/chat-history-messages", json={"role": "user", "content": "", "sessionId": sid}).json()
@@ -59,7 +61,7 @@ async def test_telegram_rejects_strangers_and_answers_owner(monkeypatch):
 
     async def fake_call(method, **kwargs):
         sent.append((method, kwargs.get("json", {})))
-        return {"ok": True}
+        return {"ok": True, "result": {"message_id": len(sent)}}
 
     bot.call = fake_call
 
@@ -71,8 +73,9 @@ async def test_telegram_rejects_strangers_and_answers_owner(monkeypatch):
     assert agent.short_term.list_sessions() == []
 
     await bot._handle(update(42, "hello jarvis"))
-    texts = [k["text"] for m, k in sent if m == "sendMessage"]
-    assert texts[-1] == "ok"
+    assert [k["text"] for m, k in sent if m == "sendMessage"][-1] == "ok"  # streamed first
+    final = [k["text"] for m, k in sent if m == "editMessageText"][-1]
+    assert final.startswith("ok") and "Tokens:" in final  # then edited with the footer
     sessions = agent.short_term.list_sessions()
     assert len(sessions) == 1 and sessions[0]["channel"] == "telegram"
 
@@ -80,3 +83,18 @@ async def test_telegram_rejects_strangers_and_answers_owner(monkeypatch):
     await bot._handle(update(42, "second chat"))
     assert len(agent.short_term.list_sessions()) == 2
     await bot.http.aclose()
+
+
+def test_chat_stream_sse(monkeypatch):
+    import json
+
+    with client(monkeypatch) as c:
+        sid = c.post("/add-new").json()["sessionId"]
+        with c.stream("POST", "/chat/stream", json={"role": "user", "content": "hi", "sessionId": sid}) as r:
+            assert r.headers["content-type"].startswith("text/event-stream")
+            events = [json.loads(line[6:]) for line in r.iter_lines() if line.startswith("data: ")]
+        assert events[0] == {"type": "text", "delta": "ok"}
+        done = events[-1]
+        assert done["type"] == "done" and done["reply"] == "ok" and done["usage"]["total_tokens"] >= 100
+        msgs = c.post("/chat-history-messages", json={"content": "", "sessionId": sid}).json()["messages"]
+        assert msgs[1]["usage"]["model_calls"] == 2  # usage is stored with the reply for the UI

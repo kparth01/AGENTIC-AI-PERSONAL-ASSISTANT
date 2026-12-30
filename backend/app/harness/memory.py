@@ -106,9 +106,10 @@ class ShortTermMemory:
             chat.summarized_upto = state.summarized_upto
             db.commit()
 
-    def append_exchange(self, state: SessionState, user_text: str, reply: str) -> None:
+    def append_exchange(self, state: SessionState, user_text: str, reply: str, meta: dict | None = None) -> None:
+        """meta (token usage, sources) is stored with the reply for the UI; it never goes to the model."""
         state.transcript.append({"role": "user", "content": user_text})
-        state.transcript.append({"role": "assistant", "content": reply})
+        state.transcript.append({"role": "assistant", "content": reply, **(meta or {})})
         self.save(state)
 
     def clear_working_context(self, session_id: str) -> None:

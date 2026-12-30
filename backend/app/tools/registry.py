@@ -11,6 +11,12 @@ class ToolContext:
     channel: str
     # Screenshots and other images the tools produced this turn; sent back to the user.
     images: list[str] = field(default_factory=list)
+    # Web pages / PDFs a tool read, or search results it found: {"kind", "title", "url"}.
+    # kind is "web", "pdf" or "browser" for pages read, "search" for search results.
+    sources: list[dict] = field(default_factory=list)
+
+    def add_source(self, kind: str, url: str, title: str = "") -> None:
+        self.sources.append({"kind": kind, "url": url, "title": (title or url).strip()[:200]})
 
 
 @dataclass

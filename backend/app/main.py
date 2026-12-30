@@ -1,12 +1,14 @@
 """FastAPI entry point: the web UI's API (same routes as JARVIS) plus Telegram and memory routes."""
 from __future__ import annotations
 
+import json
 import logging
 import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import settings
@@ -110,13 +112,7 @@ async def auth_check():
     return {"ok": True}
 
 
-@app.post("/chat", dependencies=[Depends(require_key)])
-async def chat(message: UserMessage, request: Request):
-    if not message.content.strip():
-        raise HTTPException(status_code=400, detail="Empty message")
-    agent = agent_of(request)
-    session_id = message.session_id or agent.short_term.create_session().session_id
-    result = await agent.run_turn(session_id, message.content, channel="web")
+def result_payload(result, session_id: str) -> dict:
     return {
         "role": "assistant",
         "reply": result.reply,
@@ -124,8 +120,43 @@ async def chat(message: UserMessage, request: Request):
         "sessionId": session_id,
         "images": [f"data:image/png;base64,{i}" for i in result.images],
         "toolsUsed": result.tools_used,
-        "usage": {"input_tokens": result.input_tokens, "output_tokens": result.output_tokens},
+        "sources": result.sources,
+        "usage": result.usage.to_dict(),
     }
+
+
+def _session_for(message: UserMessage, request: Request) -> tuple[Agent, str]:
+    if not message.content.strip():
+        raise HTTPException(status_code=400, detail="Empty message")
+    agent = agent_of(request)
+    return agent, message.session_id or agent.short_term.create_session().session_id
+
+
+@app.post("/chat", dependencies=[Depends(require_key)])
+async def chat(message: UserMessage, request: Request):
+    """Whole reply at once (kept for scripts and the old UI)."""
+    agent, session_id = _session_for(message, request)
+    result = await agent.run_turn(session_id, message.content, channel="web")
+    return result_payload(result, session_id)
+
+
+@app.post("/chat/stream", dependencies=[Depends(require_key)])
+async def chat_stream(message: UserMessage, request: Request):
+    """Server-sent events: status / text / reset while working, then done with sources and token usage."""
+    agent, session_id = _session_for(message, request)
+
+    async def events():
+        async for event in agent.stream_turn(session_id, message.content, channel="web"):
+            if event["type"] == "done":
+                payload = {"type": "done", **result_payload(event["result"], session_id)}
+                if event.get("failed"):
+                    payload["failed"] = True
+            else:
+                payload = event
+            yield f"data: {json.dumps(payload)}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
 @app.post("/add-new", dependencies=[Depends(require_key)])

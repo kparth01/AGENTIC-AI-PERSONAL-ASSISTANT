@@ -3,7 +3,7 @@
 Jarvis grown into an always-on personal assistant: chat from **Telegram** or the **web UI**, with temporary and permanent memory, context sized to the active model, and a real headless **browser** it can drive. It is built from [JARVIS](https://github.com/kparth01/jarvis-my-personal-ai-assistant) and deploys to **Railway**.
 
 ```
- Telegram ──webhook──┐                        ┌── web_search / fetch_url
+ Telegram ──webhook──┐                        ┌── web_search / web_fetch (pages, PDFs)
                      ▼                        ├── browser_* (headless Chromium, Playwright)
  Web UI (React) ──► FastAPI ──► Agent harness ├── remember / recall / forget_memory   (permanent)
                                   │           ├── scratchpad_write / scratchpad_read  (temporary)
@@ -27,6 +27,14 @@ One turn: **load memory → size the context → tool loop → save → learn.**
 | Prompt stability | `agent.py` | The system prompt and tool list never change, so the cached prefix stays warm. Everything per-turn (time, memories, summary, notes) goes in a `<context>` block on the latest message. The transcript stores only what you typed. |
 
 Claude-specific details (`llm/anthropic_llm.py`): official `anthropic` SDK; within a turn, Claude's blocks (including thinking) are replayed unchanged and the history is append-only; prompt caching is on; `output_config.effort` comes from `ANTHROPIC_EFFORT`; the **server-side refusal fallback** (`fallbacks: "default"`) is on by default for Opus 5.5, Sonnet 5.5 and Fable. Turn it off with `ANTHROPIC_REFUSAL_FALLBACK=false`.
+
+## Web search, web fetch, streaming, sources and tokens
+
+- **`web_search`** finds links: title, URL and snippet for each result (DuckDuckGo, or your SearXNG via `SEARXNG_URL`).
+- **`web_fetch`** gets the full text of a page or a **PDF** (text extracted with pypdf, up to 150 pages and 20 MB). Every redirect hop is checked, so it can't reach private or internal hosts.
+- **Streaming:** `POST /chat/stream` sends server-sent events: `status` (e.g. "Searching the web: …", "Reading …"), `text` deltas, `reset` (discard a preamble before a tool call), and a final `done`. The web UI fills the reply in as it streams. Telegram does the same by editing its message about once a second. `POST /chat` still returns the whole reply in one go.
+- **Sources:** every reply lists the pages and PDFs actually read (web_fetch and browser pages), each with roughly how many tokens it added. If nothing was read, it lists the search results instead.
+- **Tokens:** every reply shows input tokens (and how many were cached), output tokens, the number of model calls (including chat titles and summaries), web searches with the tokens their results added, and pages read with their tokens. Web content is billed as input on each later model call; those calls are included in the input total. The same numbers are saved with each reply, so they show again after a reload. Automatic memory extraction runs after the reply, so its tokens appear in the logs only.
 
 ## Browser (`backend/app/tools/browser.py`)
 
@@ -72,7 +80,7 @@ Cost notes: the API idles at roughly 150–250 MB of RAM, and Chromium adds abou
 
 ## API
 
-Same routes as the JARVIS UI (`/chat`, `/add-new`, `/delete-chat`, `/chat-history`, `/chat-history-messages`, `DELETE /context`), plus `GET/POST /memories`, `DELETE /memories/{id}`, `GET /status`, `GET /auth/check`, `POST /telegram/webhook` and `GET /health`. Everything except health and the webhook needs the `X-Access-Key` header when `APP_ACCESS_KEY` is set.
+Same routes as the JARVIS UI (`/chat`, plus the streaming `/chat/stream`, `/add-new`, `/delete-chat`, `/chat-history`, `/chat-history-messages`, `DELETE /context`), plus `GET/POST /memories`, `DELETE /memories/{id}`, `GET /status`, `GET /auth/check`, `POST /telegram/webhook` and `GET /health`. Everything except health and the webhook needs the `X-Access-Key` header when `APP_ACCESS_KEY` is set.
 
 ## Not carried over from JARVIS
 

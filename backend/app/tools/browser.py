@@ -144,9 +144,12 @@ def _format_snapshot(snap: dict) -> str:
 
 
 def make_browser_tools(manager: BrowserManager) -> list[Tool]:
-    async def snapshot(page) -> str:
+    async def snapshot(page, ctx: ToolContext | None = None) -> str:
         await page.wait_for_load_state("domcontentloaded")
-        return _format_snapshot(await page.evaluate(SNAPSHOT_JS))
+        snap = await page.evaluate(SNAPSHOT_JS)
+        if ctx is not None:  # a page reached by navigating counts as a source read
+            ctx.add_source("browser", snap.get("url", ""), snap.get("title", ""))
+        return _format_snapshot(snap)
 
     async def browser_open(ctx: ToolContext, url: str) -> str:
         url = await asyncio.to_thread(check_url, url, manager.allow_private)
@@ -156,22 +159,24 @@ def make_browser_tools(manager: BrowserManager) -> list[Tool]:
             await page.wait_for_load_state("networkidle", timeout=5_000)
         except Exception:
             pass  # busy pages never go idle; what has loaded is enough
-        return await snapshot(page)
+        return await snapshot(page, ctx)
 
     async def browser_read(ctx: ToolContext) -> str:
         return await snapshot(await manager.page(ctx.session_id))
 
     async def browser_click(ctx: ToolContext, element_id: int) -> str:
         page = await manager.page(ctx.session_id)
+        before = page.url
         await page.locator(f'[data-pa-id="{int(element_id)}"]').first.click(timeout=10_000)
         try:
             await page.wait_for_load_state("networkidle", timeout=5_000)
         except Exception:
             pass
-        return await snapshot(page)
+        return await snapshot(page, ctx if page.url != before else None)
 
     async def browser_type(ctx: ToolContext, element_id: int, text: str, press_enter: bool = False) -> str:
         page = await manager.page(ctx.session_id)
+        before = page.url
         field = page.locator(f'[data-pa-id="{int(element_id)}"]').first
         await field.fill(text, timeout=10_000)
         if press_enter:
@@ -180,7 +185,7 @@ def make_browser_tools(manager: BrowserManager) -> list[Tool]:
                 await page.wait_for_load_state("networkidle", timeout=8_000)
             except Exception:
                 pass
-        return await snapshot(page)
+        return await snapshot(page, ctx if page.url != before else None)
 
     async def browser_scroll(ctx: ToolContext, direction: str = "down") -> str:
         page = await manager.page(ctx.session_id)
@@ -191,7 +196,7 @@ def make_browser_tools(manager: BrowserManager) -> list[Tool]:
     async def browser_back(ctx: ToolContext) -> str:
         page = await manager.page(ctx.session_id)
         await page.go_back(wait_until="domcontentloaded")
-        return await snapshot(page)
+        return await snapshot(page, ctx)
 
     async def browser_find(ctx: ToolContext, text: str) -> str:
         page = await manager.page(ctx.session_id)
@@ -216,7 +221,8 @@ def make_browser_tools(manager: BrowserManager) -> list[Tool]:
     id_param = {"element_id": {"type": "integer", "description": "Number shown in [brackets] in the last page view"}}
     return [
         Tool("browser_open", "Open a URL in a real headless Chrome browser and return the page text and its "
-             "numbered interactive elements. Use for JavaScript-heavy sites, multi-step tasks, forms.",
+             "numbered interactive elements. Use for JavaScript-heavy sites, multi-step tasks, forms. "
+             "For PDFs use web_fetch.",
              schema({"url": {"type": "string"}}, ["url"]), browser_open),
         Tool("browser_read", "Re-read the current browser page.", schema(), browser_read),
         Tool("browser_click", "Click an element on the current page by its number.",

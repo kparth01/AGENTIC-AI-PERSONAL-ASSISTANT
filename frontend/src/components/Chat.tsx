@@ -1,7 +1,8 @@
 import TextFieldComp from "./commons/TextFieldComp";
 import ButtonComp from '../components/commons/ButtonComp';
 import Box from '@mui/material/Box';
-import api from '../api';
+import api, { streamChat } from '../api';
+import ReplyMeta from './ReplyMeta';
 import { useEffect, useRef, useState } from "react";
 import { Message, ChatResponse, ChatMsgHistory } from "../types/models";
 import Avatar from '@mui/material/Avatar';
@@ -13,6 +14,7 @@ const Chat = ({ setTopics, selectedItem, chatHistory: history, setChatHistory: s
         message: '',
     });
     const [pending, setPending] = useState(false);
+    const [status, setStatus] = useState('');
     const bottomRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
@@ -39,6 +41,8 @@ const Chat = ({ setTopics, selectedItem, chatHistory: history, setChatHistory: s
                             role: element.role,
                             content: element.content,
                             timestamp: Date.now(),
+                            sources: element.sources,
+                            usage: element.usage,
                         };
                         setHistory((prev: any) => [...prev, assistantMsg]);
                     })
@@ -77,34 +81,38 @@ const Chat = ({ setTopics, selectedItem, chatHistory: history, setChatHistory: s
         });
 
         setPending(true);
-        const res = await api.post(`/chat`, userMsg)
-        .then((res) => {
-            console.log("res.data: ", res.data)
-            const data: ChatResponse = res.data;
-            
-            const assistantMsg: Message = {
-                role: 'assistant',
-                content: data.reply,
-                timestamp: Date.now(),
-                images: data.images,
-            };
+        setStatus('');
+        // Placeholder reply that fills in as the answer streams.
+        setHistory((prev: any) => [...prev, { role: 'assistant', content: '', timestamp: Date.now() }]);
+        const updateLast = (patch: (m: Message) => Message) =>
+            setHistory((prev: Message[]) => [...prev.slice(0, -1), patch(prev[prev.length - 1])]);
 
-            setTopics((prev: any[]) =>
-                prev.map((t) =>
-                    t.sessionId === selectedItem ? { ...t, topic: data.topic } : t
-                )
-            );            
-            setHistory((prev: any) => [...prev, assistantMsg]);
-
-        })
-        .catch((error) => {
-            const detail = error?.response?.status === 401 ? 'Access key missing or wrong. Reload the page to enter it.'
+        try {
+            await streamChat(userMsg, (e) => {
+                if (e.type === 'text') {
+                    setStatus('');
+                    updateLast((m) => ({ ...m, content: m.content + e.delta }));
+                } else if (e.type === 'reset') {
+                    updateLast((m) => ({ ...m, content: '' }));
+                } else if (e.type === 'status') {
+                    setStatus(e.text);
+                } else if (e.type === 'done') {
+                    updateLast((m) => ({ ...m, content: e.reply, images: e.images,
+                                         sources: e.sources, usage: e.usage }));
+                    if (!e.failed) {
+                        setTopics((prev: any[]) =>
+                            prev.map((t) => t.sessionId === selectedItem ? { ...t, topic: e.topic } : t));
+                    }
+                }
+            });
+        } catch (error: any) {
+            const detail = error?.status === 401 ? 'Access key missing or wrong. Reload the page to enter it.'
                 : 'Could not reach the assistant. Please try again.';
-            setHistory((prev: any) => [...prev, { role: 'assistant', content: detail, timestamp: Date.now() }]);
-        })
-        .finally(() => {
+            updateLast((m) => ({ ...m, content: detail }));
+        } finally {
             setPending(false);
-        })
+            setStatus('');
+        }
     }
 
     return(
@@ -128,6 +136,7 @@ const Chat = ({ setTopics, selectedItem, chatHistory: history, setChatHistory: s
                     >
                     {history.map((chat: any, idx: number) => {
                         const isUser = chat.role === 'user';
+                        if (!isUser && !chat.content && !chat.usage) return null; // reply not started yet
                         return (
                             <>
                                 <Box key={idx} 
@@ -174,6 +183,7 @@ const Chat = ({ setTopics, selectedItem, chatHistory: history, setChatHistory: s
                                                         <Box key={i} component="img" src={src} alt="Screenshot"
                                                             sx={{ display: 'block', maxWidth: '100%', mt: 1, borderRadius: 1 }} />
                                                     ))}
+                                                    <ReplyMeta sources={chat.sources} usage={chat.usage} />
                                                 </Box>
                                             </Box>
                                         </>
@@ -182,7 +192,7 @@ const Chat = ({ setTopics, selectedItem, chatHistory: history, setChatHistory: s
                             </>
                         )
                     })}
-                    {pending && <Typography sx={{ color: 'text.secondary', fontStyle: 'italic', pl: 7 }}>Jarvis is working...</Typography>}
+                    {pending && <Typography sx={{ color: 'text.secondary', fontStyle: 'italic', pl: 7 }}>{status || 'Jarvis is working...'}</Typography>}
                     <div ref={bottomRef} />
                 </Box>
                 <Box

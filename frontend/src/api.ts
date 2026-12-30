@@ -18,3 +18,37 @@ api.interceptors.request.use((config) => {
 });
 
 export default api;
+
+export type StreamEvent =
+  | { type: 'status', text: string, tool?: string }
+  | { type: 'text', delta: string }
+  | { type: 'reset' }
+  | { type: 'done', reply: string, topic: string, images: string[], sources: any[], usage: any, failed?: boolean };
+
+// POST /chat/stream and call onEvent for each server-sent event as it arrives.
+export async function streamChat(body: object, onEvent: (e: StreamEvent) => void): Promise<void> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const key = getAccessKey();
+  if (key) headers['X-Access-Key'] = key;
+  const res = await fetch(`${API_URL}/chat/stream`, { method: 'POST', headers, body: JSON.stringify(body) });
+  if (!res.ok || !res.body) {
+    const err: any = new Error(`HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let cut;
+    while ((cut = buffer.indexOf('\n\n')) >= 0) {
+      const frame = buffer.slice(0, cut);
+      buffer = buffer.slice(cut + 2);
+      const data = frame.split('\n').filter((l) => l.startsWith('data: ')).map((l) => l.slice(6)).join('\n');
+      if (data) onEvent(JSON.parse(data));
+    }
+  }
+}

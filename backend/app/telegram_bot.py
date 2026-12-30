@@ -16,7 +16,9 @@ import re
 import httpx
 
 from .config import Settings
-from .harness.agent import Agent
+import time
+
+from .harness.agent import Agent, format_footer
 
 logger = logging.getLogger(__name__)
 
@@ -176,18 +178,73 @@ class TelegramBot:
                 session_id = self.agent.short_term.create_session(
                     topic="Telegram", channel="telegram", external_id=str(chat_id)).session_id
 
-            typing = asyncio.create_task(self._keep_typing(chat_id))
-            try:
-                result = await self.agent.run_turn(session_id, text, channel="telegram")
-            finally:
-                typing.cancel()
-            for img in result.images[:5]:
-                await self.send_photo(chat_id, img)
-            for chunk in split_message(result.reply):
-                await self.send(chat_id, chunk)
+            await self._stream_reply(chat_id, session_id, text)
         except Exception:
             logger.exception("Telegram handling failed")
             await self.send(chat_id, "Something went wrong on my side. Please try again.")
+
+    async def _stream_reply(self, chat_id, session_id: str, text: str) -> None:
+        """Stream the answer into one Telegram message by editing it as text arrives."""
+        typing = asyncio.create_task(self._keep_typing(chat_id))
+        message_id = None
+        shown = ""
+        buffer = ""
+        status = ""
+        last_edit = 0.0
+        result = None
+
+        async def show(body: str) -> None:
+            nonlocal message_id, shown, last_edit
+            body = body[-MAX_MESSAGE:] if len(body) > MAX_MESSAGE else body
+            if not body.strip() or body == shown:
+                return
+            if message_id is None:
+                data = await self.call("sendMessage", json={"chat_id": chat_id, "text": body,
+                                                            "link_preview_options": {"is_disabled": True}})
+                message_id = (data.get("result") or {}).get("message_id")
+            else:
+                await self.call("editMessageText", json={"chat_id": chat_id, "message_id": message_id,
+                                                         "text": body,
+                                                         "link_preview_options": {"is_disabled": True}})
+            shown, last_edit = body, time.monotonic()
+
+        try:
+            async for event in self.agent.stream_turn(session_id, text, channel="telegram"):
+                if event["type"] == "text":
+                    buffer += event["delta"]
+                    status = ""
+                elif event["type"] == "reset":
+                    buffer = ""
+                elif event["type"] == "status":
+                    status = "⏳ " + event["text"]
+                elif event["type"] == "done":
+                    result = event["result"]
+                    continue
+                # Telegram allows about one edit per second per chat.
+                if time.monotonic() - last_edit > 1.2:
+                    await show(buffer + ("\n\n" + status if status else "") if buffer else status)
+        finally:
+            typing.cancel()
+        if result is None:
+            return
+
+        for img in result.images[:5]:
+            await self.send_photo(chat_id, img)
+        footer = format_footer(result.sources, result.usage.to_dict())
+        chunks = split_message(f"{result.reply}\n\n{footer}")
+        if message_id is not None:
+            ok = await self.call("editMessageText", json={"chat_id": chat_id, "message_id": message_id,
+                                                          "text": chunks[0], "parse_mode": "Markdown",
+                                                          "link_preview_options": {"is_disabled": True}})
+            if not ok.get("ok"):  # Markdown rejected: plain text
+                await self.call("editMessageText", json={"chat_id": chat_id, "message_id": message_id,
+                                                         "text": chunks[0],
+                                                         "link_preview_options": {"is_disabled": True}})
+            rest = chunks[1:]
+        else:
+            rest = chunks
+        for chunk in rest:
+            await self.send(chat_id, chunk)
 
     async def _keep_typing(self, chat_id) -> None:
         while True:

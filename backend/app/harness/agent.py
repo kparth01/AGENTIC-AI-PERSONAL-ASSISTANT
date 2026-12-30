@@ -16,11 +16,12 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from typing import AsyncIterator
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from ..config import Settings
-from ..llm.base import LLMClient
+from ..llm.base import LLMClient, Usage
 from ..tools.registry import ToolContext, ToolRegistry
 from .context import ContextManager
 from .memory import EXTRACT_PROMPT, LongTermMemory, ShortTermMemory, SessionState, parse_extraction
@@ -40,7 +41,11 @@ How to answer:
 - Plain text with light Markdown (short lists, `code`) is fine; no tables, since Telegram shows them badly.
 
 Tools:
-- web_search / fetch_url for quick look-ups; browser_* tools for real browsing: JavaScript sites, clicking
+- web_search finds links; web_fetch reads a page or PDF in full. For anything current or factual, search,
+  then read the best one to three results before answering; snippets alone are rarely enough.
+  The pages and PDFs you read are listed for {owner} under your reply automatically, so don't paste URL lists
+  yourself; mention a source by name when it matters.
+- browser_* tools are for real browsing: JavaScript sites, clicking
   through pages, filling search forms, screenshots. Browse step by step: open, read the numbered elements,
   click or type, read again. Don't enter passwords or payment details, and don't submit purchases,
   bookings or messages on {owner}'s behalf without an explicit go-ahead in this conversation.
@@ -64,8 +69,53 @@ class TurnResult:
     topic: str | None
     images: list[str] = field(default_factory=list)
     tools_used: list[str] = field(default_factory=list)
-    input_tokens: int = 0
-    output_tokens: int = 0
+    sources: list[dict] = field(default_factory=list)
+    usage: Usage = field(default_factory=Usage)
+
+    @property
+    def input_tokens(self) -> int:
+        return self.usage.input_tokens
+
+    @property
+    def output_tokens(self) -> int:
+        return self.usage.output_tokens
+
+
+READ_KINDS = {"web", "pdf", "browser"}
+PAGE_TOOLS = {"web_fetch", "browser_open", "browser_read", "browser_click", "browser_type", "browser_scroll",
+              "browser_back", "browser_find"}
+
+
+def collect_references(found: list[dict], max_search: int = 5) -> list[dict]:
+    """Pages and PDFs actually read come first; search results are listed only when nothing was read."""
+    read: dict[str, dict] = {}
+    for s in found:
+        if s["kind"] in READ_KINDS and s.get("url"):
+            if s["url"] in read:
+                read[s["url"]]["tokens"] = read[s["url"]].get("tokens", 0) + s.get("tokens", 0)
+            else:
+                read[s["url"]] = dict(s)
+    if read:
+        return list(read.values())
+    searched: dict[str, dict] = {}
+    for s in found:
+        if s["kind"] == "search" and s.get("url") and s["url"] not in searched:
+            searched[s["url"]] = dict(s)
+    return list(searched.values())[:max_search]
+
+
+def status_text(name: str, args: dict) -> str:
+    if name == "web_search":
+        return f"Searching the web: {args.get('query', '')}"
+    if name == "web_fetch":
+        return f"Reading {args.get('url', '')}"
+    if name == "browser_open":
+        return f"Opening {args.get('url', '')} in the browser"
+    if name.startswith("browser_"):
+        return f"Browser: {name.removeprefix('browser_')}"
+    if name in {"remember", "recall", "forget_memory"}:
+        return "Checking memory" if name == "recall" else "Updating memory"
+    return f"Using {name}"
 
 
 class Agent:
@@ -85,58 +135,95 @@ class Agent:
 
     # ------------------------------------------------------------------
     async def run_turn(self, session_id: str, user_text: str, channel: str = "web") -> TurnResult:
+        """Non-streaming wrapper around stream_turn."""
+        result: TurnResult | None = None
+        async for event in self.stream_turn(session_id, user_text, channel):
+            if event["type"] == "done":
+                result = event["result"]
+        assert result is not None
+        return result
+
+    async def stream_turn(self, session_id: str, user_text: str, channel: str = "web") -> AsyncIterator[dict]:
+        """Yields {"type": "status" | "text" | "reset" | "done", ...}. "done" carries the TurnResult."""
         lock = self._locks.setdefault(session_id, asyncio.Lock())
         async with lock:  # one turn at a time per chat
             state = self.short_term.load(session_id, channel=channel)
+            usage = Usage()
+            result: TurnResult | None = None
             try:
-                result = await self._run(state, user_text, channel)
+                async for event in self._run(state, user_text, channel, usage):
+                    if event["type"] == "result":
+                        result = event["result"]
+                    else:
+                        yield event
             except Exception:
                 logger.exception("Turn failed for session %s", session_id)
-                result = TurnResult(reply="Something went wrong on my side while answering. Please try again.",
-                                    topic=state.topic)
-                return result  # don't save a failed exchange
+                result = None
+            if result is None:  # don't save a failed exchange
+                yield {"type": "done", "result": TurnResult(
+                    reply="Something went wrong on my side while answering. Please try again.",
+                    topic=state.topic, usage=usage), "failed": True}
+                return
+
+            if not state.topic or state.topic in {"New Chat", "Telegram"}:
+                state.topic = await self.generate_topic(user_text, usage)
+            result.topic = state.topic
             transcript_reply = result.reply
             if result.images:
                 transcript_reply += f"\n\n[{len(result.images)} screenshot(s) sent]"
-            self.short_term.append_exchange(state, user_text, transcript_reply)
-            if not state.topic or state.topic == "New Chat":
-                state.topic = await self.generate_topic(user_text)
-                self.short_term.save(state)
-            result.topic = state.topic
+            self.short_term.append_exchange(state, user_text, transcript_reply,
+                                            meta={"usage": usage.to_dict(), "sources": result.sources})
+            logger.info("Turn done: %s model calls, %s in / %s out tokens, %s sources", usage.model_calls,
+                        usage.input_tokens, usage.output_tokens, len(result.sources))
             if self.settings.memory_auto_extract:
                 self._spawn(self._extract_memories(session_id, user_text, result.reply))
-            return result
+            yield {"type": "done", "result": result}
 
-    async def _run(self, state: SessionState, user_text: str, channel: str) -> TurnResult:
+    async def _run(self, state: SessionState, user_text: str, channel: str, usage: Usage) -> AsyncIterator[dict]:
         tool_specs = self.tools.specs()
         budget = self.context.budget(self.system_prompt, tool_specs)
 
+        async def summarize(old, folded, cap):
+            return await self._summarize(old, folded, cap, usage)
+
         recent, summary, upto = await self.context.fit_history(
-            state.transcript, state.summary, state.summarized_upto, budget, self._summarize)
+            state.transcript, state.summary, state.summarized_upto, budget, summarize)
         if upto != state.summarized_upto:
             state.summary, state.summarized_upto = summary, upto
             self.short_term.save(state)
 
         memories = self.long_term.relevant(user_text, budget.memory, self.context.estimate)
         notes = self.short_term.notes(state.session_id)
-        messages: list[dict] = [dict(m) for m in recent]
+        # Only role and text go to the model; stored usage / sources stay out of the context.
+        messages: list[dict] = [{"role": m["role"], "content": m.get("content") or ""} for m in recent]
         messages.append({"role": "user", "content": self._compose_user_turn(user_text, channel, memories,
                                                                             summary, notes)})
 
         ctx = ToolContext(session_id=state.session_id, channel=channel)
         tools_used: list[str] = []
+        found_sources: list[dict] = []
         turn_start = len(messages) - 1
-        total_in = total_out = 0
         reply = ""
 
         for step in range(self.settings.max_agent_steps):
             estimated = budget.fixed + self.context.estimate_messages(messages)
-            resp = await self.llm.complete(model=self.settings.main_model, system=self.system_prompt,
-                                           messages=messages, tools=tool_specs,
-                                           max_tokens=self.spec.max_output)
+            resp = None
+            streamed = False
+            async for ev in self.llm.stream(model=self.settings.main_model, system=self.system_prompt,
+                                            messages=messages, tools=tool_specs,
+                                            max_tokens=self.spec.max_output):
+                if ev.type == "text" and ev.text:
+                    streamed = True
+                    yield {"type": "text", "delta": ev.text}
+                elif ev.type == "reset":
+                    if streamed:
+                        yield {"type": "reset"}
+                    streamed = False
+                elif ev.type == "final":
+                    resp = ev.response
+            assert resp is not None
             self.context.observe(estimated, resp.input_tokens)
-            total_in += resp.input_tokens
-            total_out += resp.output_tokens
+            usage.add(resp)
 
             if not resp.tool_calls:
                 reply = resp.text.strip()
@@ -146,14 +233,23 @@ class Agent:
                     reply = "I can't help with that one."
                 break
 
+            if streamed:  # text before a tool call was a preamble, not the answer
+                yield {"type": "reset"}
             messages.append({"role": "assistant", "content": resp.text, "tool_calls": resp.tool_calls,
                              "raw": resp.raw})
-            outputs = await asyncio.gather(*[self.tools.run(tc.name, tc.arguments, ctx) for tc in resp.tool_calls])
-            for tc, out in zip(resp.tool_calls, outputs):
+            for tc in resp.tool_calls:
+                yield {"type": "status", "text": status_text(tc.name, tc.arguments), "tool": tc.name}
+            subs = [ToolContext(ctx.session_id, ctx.channel, images=ctx.images) for _ in resp.tool_calls]
+            outputs = await asyncio.gather(*[self.tools.run(tc.name, tc.arguments, sub)
+                                             for tc, sub in zip(resp.tool_calls, subs)])
+            for tc, out, sub in zip(resp.tool_calls, outputs, subs):
                 tools_used.append(tc.name)
                 logger.info("tool %s -> %s", tc.name, "error" if out.is_error else "ok")
+                clipped = self.context.clip_tool_result(out.text, budget)
+                self._account(tc.name, clipped, out.is_error, sub.sources, usage)
+                found_sources.extend(sub.sources)
                 messages.append({"role": "tool", "tool_call_id": tc.id, "name": tc.name,
-                                 "content": self.context.clip_tool_result(out.text, budget),
+                                 "content": clipped,
                                  "images": out.images if self.spec.vision else [],
                                  "is_error": out.is_error})
 
@@ -166,8 +262,24 @@ class Agent:
         else:
             reply = reply or "I ran out of steps before finishing. Tell me to continue and I'll pick it up."
 
-        return TurnResult(reply=reply or "(no reply)", topic=state.topic, images=ctx.images,
-                          tools_used=tools_used, input_tokens=total_in, output_tokens=total_out)
+        yield {"type": "result", "result": TurnResult(
+            reply=reply or "(no reply)", topic=state.topic, images=ctx.images, tools_used=tools_used,
+            sources=collect_references(found_sources), usage=usage)}
+
+    def _account(self, tool: str, text: str, is_error: bool, sources: list[dict], usage: Usage) -> None:
+        """Attribute the tokens a web tool added to the context (they are billed as input on later calls)."""
+        tokens = self.context.estimate(text)
+        if tool == "web_search":
+            usage.web_searches += 1
+            usage.search_result_tokens += tokens
+            for s in sources:
+                s["tokens"] = 0
+        elif tool in PAGE_TOOLS and not is_error:
+            usage.page_tokens += tokens
+            read = [s for s in sources if s["kind"] in READ_KINDS]
+            usage.pages_read += len(read)
+            for s in read:
+                s["tokens"] = tokens // len(read)
 
     def _compose_user_turn(self, user_text: str, channel: str, memories, summary: str,
                            notes: dict[str, str]) -> str:
@@ -182,7 +294,8 @@ class Agent:
         return "<context>\n" + "\n\n".join(parts) + "\n</context>\n\n" + user_text
 
     # ---- housekeeping with the small model ------------------------------
-    async def _summarize(self, old_summary: str, folded: list[dict], cap_tokens: int) -> str:
+    async def _summarize(self, old_summary: str, folded: list[dict], cap_tokens: int,
+                         usage: Usage | None = None) -> str:
         convo = "\n".join(f"{m['role'].upper()}: {m.get('content', '')}" for m in folded)
         max_chars = int(cap_tokens * self.small_spec.chars_per_token)
         convo = convo[-max_chars * 4:]
@@ -192,16 +305,17 @@ class Agent:
                   f"New messages to fold in:\n{convo}\n\nReply with the updated summary only.")
         try:
             text = await self.llm.simple(model=self.settings.small_model, prompt=prompt,
-                                         max_tokens=min(cap_tokens + 200, self.small_spec.max_output))
+                                         max_tokens=min(cap_tokens + 200, self.small_spec.max_output),
+                                         usage=usage)
         except Exception:
             logger.exception("Summary failed; keeping a plain excerpt instead")
             text = (old_summary + "\n" + convo)[-max_chars:]
         return text[: max_chars + 200]
 
-    async def generate_topic(self, text: str) -> str:
+    async def generate_topic(self, text: str, usage: Usage | None = None) -> str:
         try:
             topic = await self.llm.simple(
-                model=self.settings.small_model, max_tokens=30,
+                model=self.settings.small_model, max_tokens=30, usage=usage,
                 prompt=f"Give a 3-5 word title for a chat that starts with this message. Reply with the title "
                        f"only, no quotes or punctuation.\n\nMessage: {text[:1000]}")
             return topic.strip().strip('"').splitlines()[0][:80] or "New Chat"
@@ -228,3 +342,37 @@ class Agent:
         task = asyncio.create_task(coro)
         self._background.add(task)
         task.add_done_callback(self._background.discard)
+
+
+def _k(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def format_usage_line(usage: dict) -> str:
+    """One-line token summary, e.g. 'Tokens: 12.3k in (9.0k cached) · 456 out · 3 model calls · web: ...'."""
+    parts = [f"{_k(usage.get('input_tokens', 0))} in"
+             + (f" ({_k(usage['cache_read_tokens'])} cached)" if usage.get("cache_read_tokens") else ""),
+             f"{_k(usage.get('output_tokens', 0))} out",
+             f"{usage.get('model_calls', 0)} model call{'s' if usage.get('model_calls', 0) != 1 else ''}"]
+    web = []
+    if usage.get("web_searches"):
+        web.append(f"{usage['web_searches']} search{'es' if usage['web_searches'] != 1 else ''} "
+                   f"(~{_k(usage.get('search_result_tokens', 0))} tokens)")
+    if usage.get("pages_read"):
+        web.append(f"{usage['pages_read']} page{'s' if usage['pages_read'] != 1 else ''} read "
+                   f"(~{_k(usage.get('page_tokens', 0))} tokens)")
+    line = "Tokens: " + " · ".join(parts)
+    return line + (" · web: " + ", ".join(web) if web else "")
+
+
+def format_footer(sources: list[dict], usage: dict) -> str:
+    lines = []
+    if sources:
+        label = "Sources" if any(s["kind"] != "search" for s in sources) else "Search results"
+        lines.append(f"{label}:")
+        for i, s in enumerate(sources, 1):
+            tag = " [PDF]" if s["kind"] == "pdf" else ""
+            title = s.get("title") or s["url"]
+            lines.append(f"{i}. {title}{tag}\n   {s['url']}" if title != s["url"] else f"{i}. {s['url']}{tag}")
+    lines.append(format_usage_line(usage))
+    return "\n".join(lines)
