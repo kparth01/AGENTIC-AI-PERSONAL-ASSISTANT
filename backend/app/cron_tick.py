@@ -11,10 +11,12 @@ import time
 
 import httpx
 
-from .scheduler import any_due
+from .scheduler import any_due, summary
 
 
 def main() -> int:
+    for line in summary():  # what the scheduler sees, for the logs (no secrets)
+        print(line)
     if not any_due():
         print("nothing due")
         return 0

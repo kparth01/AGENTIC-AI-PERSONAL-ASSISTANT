@@ -238,3 +238,17 @@ def any_due(now: datetime | None = None) -> bool:
     with SessionLocal() as db:
         return db.scalar(select(Schedule.id).where(Schedule.enabled.is_(True),
                                                    Schedule.next_run_at <= (now or utcnow())).limit(1)) is not None
+
+
+def summary(now: datetime | None = None) -> list[str]:
+    """One line per schedule plus the database kind, printed by the cron job."""
+    now = now or utcnow()
+    with SessionLocal() as db:
+        kind = db.get_bind().dialect.name
+        rows = db.scalars(select(Schedule).order_by(Schedule.created_at)).all()
+    lines = [f"db={kind} now={now.isoformat(timespec='seconds')}Z schedules={len(rows)}"]
+    for s in rows:
+        lines.append(f"  [{s.schedule_id}] {s.title!r} cron={s.cron!r} tz={s.timezone} enabled={s.enabled} "
+                     f"next={_iso(s.next_run_at)} last_run={_iso(s.last_run_at)} status={s.last_status!r} "
+                     f"to={s.deliver_to or 'owner'}")
+    return lines
