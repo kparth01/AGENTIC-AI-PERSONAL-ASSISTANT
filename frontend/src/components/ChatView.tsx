@@ -49,7 +49,7 @@ function UserBubble({ m }: { m: Message }) {
       {m.content && (
         <Box sx={{
           bgcolor: BRAND.blue, color: '#fff', px: 2, py: 1.25, borderRadius: '18px 18px 4px 18px',
-          maxWidth: { xs: '88%', md: '75%' }, whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontSize: 15.5,
+          maxWidth: { xs: '88%', md: '75%' }, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere', fontSize: 15.5,
         }}>
           {m.content}
         </Box>
@@ -71,7 +71,7 @@ function AssistantBubble({ m, streaming, status }: { m: Message, streaming?: boo
         <Box sx={{
           bgcolor: m.failed ? '#fdecea' : BRAND.assistantBubble, color: '#0b1220', px: 2, py: 1.25,
           borderRadius: '4px 18px 18px 18px', display: 'inline-block', maxWidth: '100%', fontSize: 15.5,
-          wordBreak: 'break-word', '& .md code': { bgcolor: 'rgba(255,255,255,0.55)' },
+          overflowWrap: 'anywhere', '& .md code': { bgcolor: 'rgba(255,255,255,0.55)' },
         }}>
           {m.failed && <ErrorOutlineIcon sx={{ fontSize: 18, color: 'error.main', mr: 0.75, verticalAlign: '-3px' }} />}
           {m.content ? <Markdown text={m.content} /> : null}
@@ -124,17 +124,28 @@ export default function ChatView(props: ChatViewProps) {
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [messages, status]);
 
+  // When the chat area shrinks (keyboard opens, composer grows), stay pinned to the latest message.
+  useEffect(() => {
+    const el = scroller.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => { if (stick.current) el.scrollTop = el.scrollHeight; });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [props.loading, messages.length === 0]);
+
   const empty = messages.length === 0 && !props.loading;
+  // On phones, focusing on load pops the keyboard and jumps the page, so only desktop autofocuses.
+  const touch = typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
   const composer = (
     <Composer key={props.composerKey} onSend={props.onSend} busy={streaming} onStop={props.onStop}
       placeholder={empty ? 'Ask Jarvis...' : 'Reply to Jarvis...'}
-      autoFocus disabledTools={props.disabledTools} onToolsChange={props.onToolsChange} />
+      autoFocus={!touch} disabledTools={props.disabledTools} onToolsChange={props.onToolsChange} />
   );
 
   if (empty) {
     return (
-      <Box sx={{ flex: 1, overflowY: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'center',
-        px: 2, pt: { xs: 6, md: props.emptyBelow ? '12vh' : '22vh' }, pb: 4 }}>
+      <Box sx={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain',
+        display: 'flex', flexDirection: 'column', alignItems: 'center', px: 2, pt: { xs: 6, md: props.emptyBelow ? '12vh' : '22vh' }, pb: 4 }}>
         <Box sx={{ width: '100%', maxWidth: 620 }}>
           {props.heading}
           {props.emptyTitle && (
@@ -158,7 +169,8 @@ export default function ChatView(props: ChatViewProps) {
       <Box ref={scroller} onScroll={(e) => {
         const el = e.currentTarget;
         stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-      }} sx={{ flex: 1, overflowY: 'auto', px: { xs: 1.5, md: 3 } }}>
+      }} sx={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain',
+        WebkitOverflowScrolling: 'touch', px: { xs: 1.5, md: 3 } }}>
         <Box sx={{ maxWidth: 820, mx: 'auto', py: 3, display: 'flex', flexDirection: 'column', gap: 2.5 }}>
           {props.loading && <Typography sx={{ color: 'text.secondary', textAlign: 'center' }}>Loading chat...</Typography>}
           {messages.map((m, i) => {
@@ -169,7 +181,8 @@ export default function ChatView(props: ChatViewProps) {
           })}
         </Box>
       </Box>
-      <Box sx={{ px: { xs: 1.5, md: 3 }, pb: 'calc(env(safe-area-inset-bottom) + 14px)', pt: 1 }}>
+      <Box sx={{ flexShrink: 0, px: { xs: 1.5, md: 3 }, pb: 'calc(env(safe-area-inset-bottom) + 14px)', pt: 1,
+        pl: { xs: 'max(12px, env(safe-area-inset-left))' }, pr: { xs: 'max(12px, env(safe-area-inset-right))' } }}>
         <Box sx={{ maxWidth: 820, mx: 'auto' }}>
           {composer}
           <Typography sx={{ textAlign: 'center', fontSize: 11.5, color: 'text.secondary', mt: 0.75 }}>

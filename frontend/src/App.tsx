@@ -390,14 +390,14 @@ export default function App() {
   ) : undefined;
 
   return (
-    <Box sx={{ height: '100%', display: 'flex', bgcolor: '#fff' }}>
+    <Box sx={{ height: '100%', width: '100%', overflow: 'hidden', display: 'flex', bgcolor: '#fff' }}>
       {isMobile ? (
         <Drawer open={drawerOpen} onClose={closeDrawer} slotProps={{ paper: { sx: { border: 'none' } } }}>
           {sidebar(true)}
         </Drawer>
       ) : sidebar(false)}
 
-      <Box component="main" sx={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', height: '100%' }}>
+      <Box component="main" sx={{ flex: 1, minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', height: '100%' }}>
         <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, px: { xs: 1, md: 2.5 }, minHeight: 60,
           pt: 'env(safe-area-inset-top)' }}>
           {isMobile && (

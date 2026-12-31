@@ -17,7 +17,7 @@ import type { AppSettings, IndexedDocument, Memory, ModelInfo, ScheduledTask } f
 
 function Page({ title, subtitle, children }: { title: string, subtitle: string, children: ReactNode }) {
   return (
-    <Box sx={{ flex: 1, overflowY: 'auto', px: { xs: 2, md: 4 }, py: { xs: 3, md: 5 } }}>
+    <Box sx={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden', overscrollBehavior: 'contain', px: { xs: 2, md: 4 }, py: { xs: 3, md: 5 } }}>
       <Box sx={{ maxWidth: 760, mx: 'auto' }}>
         <Typography component="h1" sx={{ fontSize: 28, fontWeight: 600, color: '#0f172a', letterSpacing: '-0.01em' }}>
           {title}

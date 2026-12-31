@@ -139,7 +139,7 @@ export default function Composer({ onSend, busy, onStop, placeholder, autoFocus,
       onDragLeave={() => setDragging(false)}
       onDrop={onDrop}
       sx={{
-        width: '100%', bgcolor: '#fff', borderRadius: '18px', px: 1.25, pt: 1.25, pb: 1,
+        width: '100%', minWidth: 0, maxWidth: '100%', bgcolor: '#fff', borderRadius: '18px', px: 1.25, pt: 1.25, pb: 1,
         border: `1px solid ${dragging ? BRAND.blue : '#e6ebf1'}`,
         boxShadow: '0 4px 18px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04)',
         transition: 'border-color .15s, box-shadow .15s',
