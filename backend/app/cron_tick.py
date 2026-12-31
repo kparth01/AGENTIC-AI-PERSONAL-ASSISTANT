@@ -52,7 +52,7 @@ def selftest(token: str) -> None:
     cron = f"{local.minute} {local.hour} {local.day} {local.month} *"
     session = ShortTermMemory().create_session(topic="Scheduled: Scheduler test").session_id
     test = store.create("Scheduler test", "Reply with one short line: the scheduler test worked and the current time "
-                        "in Singapore.", cron, session, deliver_to=chat.external_id)
+                        "in Singapore.", cron, session, deliver_to=chat.external_id, once=True)
     with SessionLocal() as db:
         db.add(AppSetting(key=key, value=test["scheduleId"]))
         db.commit()

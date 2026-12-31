@@ -140,6 +140,79 @@ def describe(expr: str) -> str:
     return f"cron {c.expr}"
 
 
+# ---- plain-language times ----------------------------------------------------------------
+
+_DAYS = {"daily": "*", "every day": "*", "weekdays": "1-5", "weekends": "0,6", "once": "*"}
+_DAY_NAMES = {"sun": 0, "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6}
+
+
+def parse_time(text: str) -> tuple[int, int]:
+    """'16:30', '4:30 PM', '9am', '09:00' -> (hour, minute). A bare '4:30' is ambiguous and refused."""
+    m = re.fullmatch(r"\s*(\d{1,2})(?:[:.](\d{2}))?\s*([ap])?\.?\s*(?:m\.?)?\s*", text.lower())
+    if not m:
+        raise CronError(f"Can't read the time {text!r}; use 24-hour HH:MM like 16:30.")
+    raw_hour, minute, ampm = m.group(1), int(m.group(2) or 0), m.group(3)
+    hour = int(raw_hour)
+    if minute > 59:
+        raise CronError(f"{text!r} has an invalid minute.")
+    if ampm:
+        if not 1 <= hour <= 12:
+            raise CronError(f"{text!r} isn't a valid 12-hour time.")
+        hour = hour % 12 + (12 if ampm == "p" else 0)
+    elif 1 <= hour <= 12 and not raw_hour.startswith("0"):
+        raise CronError(f"{text!r} could be AM or PM. Ask the owner which, or pass 24-hour time "
+                        f"({hour:02d}:{minute:02d} or {hour % 12 + 12:02d}:{minute:02d}).")
+    elif hour > 23:
+        raise CronError(f"{text!r} isn't a valid time.")
+    return hour, minute
+
+
+def build_cron(time_text: str, days: str = "daily", date_text: str = "", tz_name: str = "Asia/Singapore",
+               now_utc: datetime | None = None) -> tuple[str, bool]:
+    """Turn a time and days into (cron, once). days: daily, weekdays, weekends, mon,wed,fri or once."""
+    hour, minute = parse_time(time_text)
+    key = (days or "daily").strip().lower()
+    if key == "once":
+        tz = ZoneInfo(tz_name)
+        now_local = (now_utc or utcnow()).replace(tzinfo=timezone.utc).astimezone(tz).replace(tzinfo=None)
+        if date_text.strip():
+            try:
+                day = datetime.strptime(date_text.strip(), "%Y-%m-%d")
+            except ValueError as exc:
+                raise CronError("date must be YYYY-MM-DD.") from exc
+            when = day.replace(hour=hour, minute=minute)
+            if when <= now_local:
+                raise CronError(f"{when:%d %b %Y %H:%M} has already passed in {tz_name}.")
+        else:  # the next time that clock time comes round: today, or tomorrow if it has passed
+            when = now_local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if when <= now_local:
+                when += timedelta(days=1)
+        return f"{minute} {hour} {when.day} {when.month} *", True
+    if key in _DAYS:
+        dow = _DAYS[key]
+    else:
+        parts = [p.strip()[:3] for p in re.split(r"[,\s]+", key) if p.strip()]
+        if not parts or any(p not in _DAY_NAMES for p in parts):
+            raise CronError("days must be daily, weekdays, weekends, once, or day names like mon,wed,fri.")
+        dow = ",".join(str(_DAY_NAMES[p]) for p in parts)
+    return f"{minute} {hour} * * {dow}", False
+
+
+def local_text(dt_utc: datetime | None, tz_name: str, now_utc: datetime | None = None) -> str:
+    """'today 16:30 (in 12 min)' / 'Mon 04 Jan 09:00 (in 3 days)' in the owner's time zone."""
+    if dt_utc is None:
+        return "not scheduled"
+    tz = ZoneInfo(tz_name)
+    now = now_utc or utcnow()
+    local = dt_utc.replace(tzinfo=timezone.utc).astimezone(tz)
+    today = now.replace(tzinfo=timezone.utc).astimezone(tz).date()
+    day = ("today" if local.date() == today else "tomorrow" if local.date() == today + timedelta(days=1)
+           else local.strftime("%a %d %b"))
+    mins = max(0, int((dt_utc - now).total_seconds() // 60))
+    until = f"{mins} min" if mins < 120 else f"{mins // 60} h" if mins < 48 * 60 else f"{mins // 1440} days"
+    return f"{day} {local:%H:%M} (in {until})"
+
+
 # ---- store --------------------------------------------------------------------------
 
 
@@ -149,7 +222,9 @@ def _iso(dt: datetime | None) -> str | None:
 
 def schedule_dict(s: Schedule) -> dict:
     return {"scheduleId": s.schedule_id, "title": s.title, "prompt": s.prompt, "cron": s.cron,
-            "when": describe(s.cron), "timezone": s.timezone, "enabled": s.enabled,
+            "when": (f"once at {s.cron.split()[1].zfill(2)}:{s.cron.split()[0].zfill(2)}" if s.once
+                     else describe(s.cron)), "once": bool(s.once), "timezone": s.timezone, "enabled": s.enabled,
+            "nextRunLocal": local_text(s.next_run_at, s.timezone) if s.enabled else "paused",
             "deliverTo": s.deliver_to or "", "sessionId": s.session_id,
             "nextRunAt": _iso(s.next_run_at) if s.enabled else None, "lastRunAt": _iso(s.last_run_at),
             "lastStatus": s.last_status or ""}
@@ -159,7 +234,8 @@ class Schedules:
     def __init__(self, timezone_name: str):
         self.tz = timezone_name
 
-    def create(self, title: str, prompt: str, cron: str, session_id: str, deliver_to: str = "") -> dict:
+    def create(self, title: str, prompt: str, cron: str, session_id: str, deliver_to: str = "",
+               once: bool = False) -> dict:
         Cron(cron)  # validate
         deliver_to = deliver_to.strip()
         if deliver_to and not re.fullmatch(r"@[A-Za-z0-9_]{4,}|-?\d+", deliver_to):
@@ -169,7 +245,7 @@ class Schedules:
                 raise CronError(f"There are already {MAX_SCHEDULES} schedules; delete one first.")
             s = Schedule(schedule_id=uuid.uuid4().hex[:8], title=title.strip()[:120] or "Scheduled task",
                          prompt=prompt.strip(), cron=Cron(cron).expr, timezone=self.tz, enabled=True,
-                         deliver_to=deliver_to, session_id=session_id,
+                         deliver_to=deliver_to, session_id=session_id, once=once,
                          next_run_at=next_run_utc(cron, self.tz))
             db.add(s)
             db.commit()
@@ -217,8 +293,11 @@ class Schedules:
             for s in due:
                 scheduled = s.next_run_at  # read before the UPDATE, which refreshes the object
                 upcoming = next_run_utc(s.cron, s.timezone, now)
+                values = {"next_run_at": upcoming}
+                if s.once:  # a one-off is switched off once claimed
+                    values["enabled"] = False
                 won = db.execute(update(Schedule).where(Schedule.id == s.id, Schedule.next_run_at == scheduled)
-                                 .values(next_run_at=upcoming)).rowcount
+                                 .values(**values)).rowcount
                 if won:
                     run_now = now - scheduled <= MISSED_GRACE
                     if not run_now:

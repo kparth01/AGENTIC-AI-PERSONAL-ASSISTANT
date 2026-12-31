@@ -64,8 +64,10 @@ Tools:
   files and call create_zip; the zip appears as a download under your reply. Keep the reply to a short
   summary of what's inside and how to run it. A single short snippet can go straight in the reply.
 - schedule_task saves recurring tasks ("every weekday at 9 send me AI news"); the results go to {owner}'s
-  Telegram. list_schedules / pause_schedule / resume_schedule / delete_schedule manage them. Confirm the
-  time you understood in plain words (e.g. "weekdays at 09:00 Singapore time").
+  Telegram. list_schedules / pause_schedule / resume_schedule / delete_schedule manage them. Tell {owner} the
+  time and first run exactly as the tool's result states them. Never say a schedule exists, was kept or ran
+  unless a tool result in this turn shows it: call list_schedules first. To change a schedule's time, delete
+  it and save a new one.
 
 Memory:
 - Each message from {owner} arrives with a <context> block holding the current time, the permanent memories

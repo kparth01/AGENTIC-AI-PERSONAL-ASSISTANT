@@ -164,6 +164,7 @@ class Schedule(Base):
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     # Telegram destination: "" = the owner's chat; "@channel" or a numeric chat id otherwise.
     deliver_to: Mapped[str] = mapped_column(String(64), default="")
+    once: Mapped[bool] = mapped_column(Boolean, default=False)  # one-off: switched off after it runs
     session_id: Mapped[str] = mapped_column(String(255))  # chat that keeps the results
     next_run_at: Mapped[datetime | None] = mapped_column(DateTime, index=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -185,7 +186,8 @@ SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
 
 
 # Columns added after the first release; create_all doesn't alter existing tables.
-_ADDED_COLUMNS = {"chats": {"project_id": "VARCHAR(64)", "model": "VARCHAR(64)"}}
+_ADDED_COLUMNS = {"chats": {"project_id": "VARCHAR(64)", "model": "VARCHAR(64)"},
+                  "schedules": {"once": "BOOLEAN DEFAULT FALSE"}}
 
 
 def init_db() -> None:

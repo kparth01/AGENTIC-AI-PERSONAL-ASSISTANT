@@ -149,3 +149,61 @@ def test_cron_job_wakes_the_api_only_when_something_is_due(monkeypatch):
         db.execute(update(Schedule).values(next_run_at=utcnow() - timedelta(minutes=1)))
         db.commit()
     assert cron_tick.main() == 0 and posts == ["https://api.example/cron/tick"]
+
+
+# ---- the 31 Dec bug: "4:30 PM" was saved as 04:30 by the model's cron ---------------------------------
+from app.scheduler import build_cron, local_text, parse_time  # noqa: E402
+
+
+def test_times_are_parsed_by_code_and_ambiguous_ones_refused():
+    assert parse_time("4:30 PM") == (16, 30)
+    assert parse_time("4:30pm") == (16, 30)
+    assert parse_time("9am") == (9, 0)
+    assert parse_time("12:15 am") == (0, 15)
+    assert parse_time("12 pm") == (12, 0)
+    assert parse_time("16:30") == (16, 30)
+    assert parse_time("04:30") == (4, 30)  # a leading zero means 24-hour
+    with pytest.raises(CronError, match="AM or PM"):
+        parse_time("4:30")
+    with pytest.raises(CronError):
+        parse_time("25:00")
+    assert build_cron("4:30 PM", "daily") == ("30 16 * * *", False)
+    assert build_cron("9am", "weekdays") == ("0 9 * * 1-5", False)
+    assert build_cron("19:00", "mon,wed,fri") == ("0 19 * * 1,3,5", False)
+
+
+def test_one_off_runs_today_or_tomorrow_and_switches_itself_off():
+    at_1615_sgt = datetime(2026, 12, 31, 8, 15)  # 16:15 in Singapore
+    assert build_cron("4:30 PM", "once", tz_name="Asia/Singapore", now_utc=at_1615_sgt) == ("30 16 31 12 *", True)
+    assert build_cron("9am", "once", tz_name="Asia/Singapore", now_utc=at_1615_sgt) == ("0 9 1 1 *", True)
+    with pytest.raises(CronError, match="passed"):
+        build_cron("10:00 am", "once", "2026-12-30", "Asia/Singapore", now_utc=at_1615_sgt)
+    store = Schedules("Asia/Singapore")
+    s = store.create("Test", "Say hi", "30 16 31 12 *", session_id="s1", once=True)
+    with SessionLocal() as db:
+        db.execute(update(Schedule).values(next_run_at=utcnow() - timedelta(minutes=1)))
+        db.commit()
+    assert [x["scheduleId"] for x, run in store.claim_due()] == [s["scheduleId"]]
+    assert store.get(s["scheduleId"])["enabled"] is False  # won't come back next year
+    assert local_text(datetime(2026, 12, 31, 8, 30), "Asia/Singapore", at_1615_sgt) == "today 16:30 (in 15 min)"
+
+
+async def test_four_thirty_pm_on_telegram_is_saved_as_16_30():
+    asked = LLMResponse(text="", stop_reason="tool_use", input_tokens=200, tool_calls=[ToolCall(
+        id="c1", name="schedule_task", arguments={"title": "Test", "task": "Send a test message.",
+                                                   "time": "4:30"})])
+    fixed = LLMResponse(text="", stop_reason="tool_use", input_tokens=200, tool_calls=[ToolCall(
+        id="c2", name="schedule_task", arguments={"title": "Test", "task": "Send a test message.",
+                                                   "time": "4:30 PM", "days": "daily"})])
+    llm = FakeLLM([asked, fixed, LLMResponse(text="Saved: daily at 16:30.", input_tokens=300)])
+    agent = make_agent(llm)
+    store = Schedules("Asia/Singapore")
+    agent.tools.extend(make_schedule_tools(store, lambda t: agent.short_term.create_session(topic=t).session_id))
+    state = agent.short_term.create_session(channel="telegram", external_id="555")
+    await agent.run_turn(state.session_id, "Create a scheduler for 4:30 PM", channel="telegram")
+    first = [m for m in llm.calls[1]["messages"] if m["role"] == "tool"][-1]
+    assert first["is_error"] and "AM or PM" in first["content"]  # the bare 4:30 was refused, not guessed
+    [s] = store.list()
+    assert s["cron"] == "30 16 * * *" and s["when"] == "every day at 16:30"
+    saved = [m for m in llm.calls[2]["messages"] if m["role"] == "tool"][-1]["content"]
+    assert "every day at 16:30 Asia/Singapore time" in saved and "next run" in saved

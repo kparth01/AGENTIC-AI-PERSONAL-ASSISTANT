@@ -253,7 +253,7 @@ export function SchedulesPage({ onOpenChat }: { onOpenChat: (id: string) => void
               <Typography sx={{ fontSize: 15 }}>{s.title}</Typography>
               <Typography sx={{ fontSize: 12.5, color: 'text.secondary' }}>
                 {s.when}{s.deliverTo ? ` · to ${s.deliverTo}` : ''}
-                {s.enabled ? ` · next ${at(s.nextRunAt)}` : ' · paused'}
+                {s.enabled ? ` · next ${s.nextRunLocal || at(s.nextRunAt)}` : s.once && s.lastRunAt ? ' · done' : ' · paused'}
                 {s.lastStatus ? ` · last: ${s.lastStatus}` : ''}
               </Typography>
             </Box>

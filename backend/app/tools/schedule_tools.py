@@ -4,7 +4,7 @@ from __future__ import annotations
 from sqlalchemy import select
 
 from ..db import Chat, SessionLocal
-from ..scheduler import CronError, Schedules
+from ..scheduler import CronError, Schedules, build_cron
 from .registry import Tool, ToolContext, ToolOutput, schema
 
 
@@ -15,23 +15,30 @@ def _telegram_chat_of(session_id: str) -> str:
 
 
 def _line(s: dict) -> str:
-    state = f"next {s['nextRunAt'][:16].replace('T', ' ')} UTC" if s["enabled"] else "paused"
-    where = s["deliverTo"] or "your Telegram"
-    last = f", last: {s['lastStatus']}" if s["lastStatus"] else ""
-    return f"- [{s['scheduleId']}] {s['title']}: {s['when']} ({s['timezone']}), to {where}, {state}{last}"
+    state = f"next run {s['nextRunLocal']}" if s["enabled"] else ("done" if s["once"] and s["lastRunAt"] else "paused")
+    where = s["deliverTo"] or "the owner's Telegram"
+    last = f", last result: {s['lastStatus']}" if s["lastStatus"] else ""
+    return f"- [{s['scheduleId']}] {s['title']}: {s['when']} {s['timezone']} time, to {where}, {state}{last}"
 
 
 def make_schedule_tools(schedules: Schedules, new_session) -> list[Tool]:
     """new_session(title) -> session_id of a fresh chat that will hold the schedule's results."""
 
-    def schedule_task(ctx: ToolContext, title: str, task: str, cron: str, deliver_to: str = "") -> ToolOutput:
+    def schedule_task(ctx: ToolContext, title: str, task: str, time: str = "", days: str = "daily", date: str = "",
+                      cron: str = "", deliver_to: str = "") -> ToolOutput:
         deliver_to = deliver_to.strip() or _telegram_chat_of(ctx.session_id)
         try:
-            s = schedules.create(title, task, cron, new_session(title), deliver_to=deliver_to)
+            once = False
+            if not cron.strip():
+                if not time.strip():
+                    raise CronError("Give the time (e.g. 16:30).")
+                cron, once = build_cron(time, days, date, schedules.tz)
+            s = schedules.create(title, task, cron, new_session(title), deliver_to=deliver_to, once=once)
         except CronError as exc:
-            return ToolOutput(f"Couldn't save the schedule: {exc}", is_error=True)
-        return ToolOutput("Saved.\n" + _line(s) + "\nTell the owner when it runs first, in their time zone. "
-                          "Each run's result also appears in a web chat named after the schedule.")
+            return ToolOutput(f"Not saved: {exc}", is_error=True)
+        return ToolOutput("Saved.\n" + _line(s) + "\nTell the owner exactly this time and first run, in these "
+                          "words; don't restate it differently. Each run's result also appears in a web chat named "
+                          "after the schedule.")
 
     def list_schedules(ctx: ToolContext) -> str:
         items = schedules.list()
@@ -57,18 +64,24 @@ def make_schedule_tools(schedules: Schedules, new_session) -> list[Tool]:
     sid = {"schedule_id": {"type": "string", "description": "The id shown by list_schedules, e.g. 3f9a1c2b."}}
     return [
         Tool("schedule_task",
-             "Save a recurring task, e.g. 'every weekday at 9 send me AI news'. At each time the task prompt runs "
-             "with all your tools and the reply is posted to the owner's Telegram (or a Telegram channel). "
-             f"Times are in the owner's time zone ({schedules.tz}). Convert the request to a 5-field cron: "
-             "minute hour day-of-month month day-of-week (0=Sunday), e.g. weekdays at 9:00 = '0 9 * * 1-5', "
-             "every Monday 8:30 = '30 8 * * 1', daily 7pm = '0 19 * * *'. Write `task` as a complete instruction "
-             "for your future self, who won't see this chat.",
+             "Save a scheduled task, e.g. 'every weekday at 9am send me AI news' or a one-off 'at 4:30 PM today'. "
+             "At each time the task runs with all your tools and the reply is posted to the owner's Telegram (or a "
+             f"Telegram channel). Times are the owner's local time ({schedules.tz}). Pass the time as the owner "
+             "said it, with AM/PM, or as 24-hour HH:MM (4:30 PM = 16:30). If the owner gave no AM/PM and it isn't "
+             "obvious, ask first. Write `task` as a complete instruction for your future self, who won't see "
+             "this chat.",
              schema({"title": {"type": "string", "description": "Short name, e.g. 'AI news'."},
                      "task": {"type": "string", "description": "What to do at each run, fully spelled out."},
-                     "cron": {"type": "string", "description": "5-field cron in the owner's time zone."},
+                     "time": {"type": "string", "description": "Local time: '16:30', '4:30 PM' or '9am'."},
+                     "days": {"type": "string", "description": "daily (default), weekdays, weekends, day names "
+                              "like 'mon,wed,fri', or once (a single run: today, or tomorrow if the time "
+                              "has passed, or on `date`)."},
+                     "date": {"type": "string", "description": "For days=once only: YYYY-MM-DD."},
+                     "cron": {"type": "string", "description": "Advanced, instead of time/days: a 5-field cron in "
+                              "local time. Only for patterns time/days can't express."},
                      "deliver_to": {"type": "string", "description": "Optional Telegram channel (@name) or chat id. "
                                     "Default: the owner's own Telegram chat."}},
-                    ["title", "task", "cron"]),
+                    ["title", "task"]),
              schedule_task),
         Tool("list_schedules", "List the owner's scheduled tasks with ids, times and last result.", schema(),
              list_schedules),

@@ -101,6 +101,8 @@ export interface ScheduledTask {
   deliverTo: string
   sessionId: string
   nextRunAt: string | null
+  nextRunLocal: string
+  once: boolean
   lastRunAt: string | null
   lastStatus: string
 }
