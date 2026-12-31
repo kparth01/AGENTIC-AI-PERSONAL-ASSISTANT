@@ -60,6 +60,10 @@ class Settings:
     searxng_url: str = field(default_factory=lambda: os.getenv("SEARXNG_URL", ""))
     # Optional search APIs, tried before keyless scraping (which search engines often block from servers).
     brave_search_api_key: str = field(default_factory=lambda: os.getenv("BRAVE_SEARCH_API_KEY", ""))
+    # RAG: uploaded documents are embedded with OpenAI and kept for this many days.
+    rag_retention_days: int = field(default_factory=lambda: int(os.getenv("RAG_RETENTION_DAYS", "90")))
+    embedding_model: str = field(default_factory=lambda: os.getenv("EMBEDDING_MODEL", "text-embedding-3-small"))
+    embedding_dimensions: int = field(default_factory=lambda: int(os.getenv("EMBEDDING_DIMENSIONS", "512")))
     exa_api_key: str = field(default_factory=lambda: os.getenv("EXA_API_KEY", ""))
     tavily_api_key: str = field(default_factory=lambda: os.getenv("TAVILY_API_KEY", ""))
 

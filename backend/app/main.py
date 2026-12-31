@@ -6,12 +6,13 @@ import binascii
 import json
 import logging
 import re
+import asyncio
 import secrets
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .config import settings
@@ -21,10 +22,12 @@ from .harness.memory import LongTermMemory, ShortTermMemory
 from .harness.model_registry import get_spec
 from .library import AttachmentError, Attachments, Projects, UISettings
 from .llm import make_llm
+from .rag import DocumentStore, FileStore, OpenAIEmbedder, RagError, purge_daily
 from .telegram_bot import TelegramBot
 from .tools.basic import make_basic_tools
 from .tools.browser import BrowserManager, make_browser_tools
 from .tools.memory_tools import make_memory_tools
+from .tools.rag_tools import make_rag_tools
 from .tools.registry import ToolRegistry
 from .tools.web import make_web_tools
 
@@ -63,13 +66,19 @@ def build_agent() -> tuple[Agent, BrowserManager | None]:
                                 brave_key=settings.brave_search_api_key, tavily_key=settings.tavily_api_key,
                                 exa_key=settings.exa_api_key))
     tools.extend(make_memory_tools(long_term, short_term))
+    documents = DocumentStore(OpenAIEmbedder(settings.embedding_model, settings.embedding_dimensions),
+                              settings.rag_retention_days)
+    files = FileStore()
+    tools.extend(make_rag_tools(documents, files))
     browser = None
     if settings.browser_enabled:
         browser = BrowserManager(settings.browser_idle_seconds, settings.browser_allow_private_hosts)
         tools.extend(make_browser_tools(browser))
     ui_settings = UISettings({"owner_name": settings.owner_name, "default_model": settings.main_model})
-    return Agent(settings, make_llm(settings), tools, short_term, long_term, ui_settings=ui_settings,
-                 projects=Projects(), attachments=Attachments(settings.max_upload_mb * 1024 * 1024)), browser
+    agent = Agent(settings, make_llm(settings), tools, short_term, long_term, ui_settings=ui_settings,
+                  projects=Projects(), attachments=Attachments(settings.max_upload_mb * 1024 * 1024))
+    agent.documents, agent.files = documents, files
+    return agent, browser
 
 
 @asynccontextmanager
@@ -84,7 +93,9 @@ async def lifespan(app: FastAPI):
     logger.info("Model %s (%s), context window %s, input ceiling %s", settings.main_model,
                 settings.llm_provider, agent.spec.context_window, settings.context_max_input_tokens)
     await telegram.start()
+    purger = asyncio.create_task(purge_daily(agent.documents))  # also purges right away
     yield
+    purger.cancel()
     await telegram.stop()
     if browser:
         await browser.shutdown()
@@ -194,6 +205,7 @@ def result_payload(result, session_id: str) -> dict:
         "images": [f"data:image/png;base64,{i}" for i in result.images],
         "toolsUsed": result.tools_used,
         "sources": result.sources,
+        "files": result.files,
         "usage": result.usage.to_dict(),
     }
 
@@ -393,10 +405,46 @@ async def upload_attachment(body: AttachmentIn, request: Request):
         data = base64.b64decode(body.data.split(",", 1)[-1], validate=True)
     except (binascii.Error, ValueError):
         raise HTTPException(status_code=400, detail="The file data isn't valid base64") from None
+    agent = agent_of(request)
     try:
-        return agent_of(request).attachments.add(body.name, body.mime, data)
+        att = agent.attachments.add(body.name, body.mime, data)
     except AttachmentError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    if att["kind"] == "text":  # index it so later chats can search it (RAG)
+        stored = agent.attachments.get_many([att["id"]])[0]
+        try:
+            doc = await agent.documents.add(stored.name, stored.text, attachment_id=stored.attachment_id)
+            att["documentId"] = doc["documentId"]
+        except RagError as exc:
+            att["indexError"] = str(exc)
+        except Exception:  # noqa: BLE001 - the upload itself still worked
+            logger.exception("Indexing %s failed", stored.name)
+            att["indexError"] = "Indexing failed; the file can still be used in this chat."
+    return att
+
+
+# ---- documents (RAG) and generated files ---------------------------------------------------
+@app.get("/documents", dependencies=[Depends(require_key)])
+async def list_documents(request: Request):
+    agent = agent_of(request)
+    agent.documents.purge_expired()
+    return {"documents": agent.documents.list(), "retentionDays": settings.rag_retention_days}
+
+
+@app.delete("/documents/{document_id}", dependencies=[Depends(require_key)])
+async def delete_document(document_id: str, request: Request):
+    if not agent_of(request).documents.delete(document_id):
+        raise HTTPException(status_code=404, detail="Document not found")
+    return {"deleted": True}
+
+
+@app.get("/files/{file_id}", dependencies=[Depends(require_key)])
+async def download_file(file_id: str, request: Request):
+    f = agent_of(request).files.get(file_id)
+    if f is None:
+        raise HTTPException(status_code=404, detail="File not found")
+    safe = re.sub(r'[^A-Za-z0-9._-]', "_", f.name)
+    return Response(f.data, media_type=f.mime, headers={"Content-Disposition": f'attachment; filename="{safe}"'})
 
 
 # ---- permanent memory -------------------------------------------------------------

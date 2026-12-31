@@ -8,3 +8,4 @@ anthropic==2.25.0
 openai==3.76.1
 playwright==1.66.1
 pypdf==7.4.2
+numpy>=2.1,<3

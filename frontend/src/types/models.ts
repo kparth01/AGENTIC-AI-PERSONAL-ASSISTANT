@@ -12,6 +12,7 @@ export interface Message {
   timestamp?: number
   images?: string[]
   sources?: Source[]
+  files?: GeneratedFile[]
   usage?: Usage
   model?: string
   attachments?: AttachmentRef[]
@@ -19,7 +20,7 @@ export interface Message {
 }
 
 export interface Source {
-  kind: 'web' | 'pdf' | 'browser' | 'search'
+  kind: 'web' | 'pdf' | 'browser' | 'search' | 'doc'
   url: string
   title: string
   tokens?: number
@@ -78,6 +79,24 @@ export interface Attachment {
   mime: string
   size: number
   chars: number
+  documentId?: string
+  indexError?: string
+}
+
+export interface GeneratedFile {
+  id: string
+  name: string
+  mime: string
+  size: number
+}
+
+export interface IndexedDocument {
+  documentId: string
+  name: string
+  chunks: number
+  chars: number
+  createdAt: string | null
+  expiresAt: string | null
 }
 
 export interface Memory {

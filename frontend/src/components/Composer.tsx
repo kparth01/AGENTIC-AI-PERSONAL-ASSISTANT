@@ -148,7 +148,8 @@ export default function Composer({ onSend, busy, onStop, placeholder, autoFocus,
       {files.length > 0 && (
         <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 0.75, px: 0.5, pb: 1 }}>
           {files.map((f) => (
-            <Tooltip key={f.key} title={f.error || ''}>
+            <Tooltip key={f.key} title={f.error || (f.attachment?.documentId ? 'Indexed: Jarvis can search it in any chat for 90 days'
+              : f.attachment?.indexError || '')}>
               <Chip size="small" label={f.name}
                 color={f.status === 'error' ? 'error' : 'default'}
                 variant={f.status === 'error' ? 'outlined' : 'filled'}

@@ -1,5 +1,5 @@
 import axios from 'axios';
-import type { Attachment, Source, Usage } from './types/models';
+import type { Attachment, GeneratedFile, Source, Usage } from './types/models';
 
 // Backend URL: set VITE_API_URL at build time (Railway passes it as a build variable).
 export const API_URL = (import.meta.env.VITE_API_URL || 'http://localhost:8000').replace(/\/$/, '');
@@ -29,7 +29,7 @@ export type StreamEvent =
   | { type: 'text', delta: string }
   | { type: 'reset' }
   | { type: 'done', reply: string, topic: string, sessionId: string, images: string[], sources: Source[],
-      usage: Usage, failed?: boolean };
+      files?: GeneratedFile[], usage: Usage, failed?: boolean };
 
 export interface StreamBody {
   content: string
@@ -76,6 +76,19 @@ const readAsDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
   reader.onerror = () => reject(reader.error);
   reader.readAsDataURL(file);
 });
+
+// Download a file the assistant made (needs the access key header, so fetch it rather than link to it).
+export async function downloadFile(file: GeneratedFile): Promise<void> {
+  const res = await api.get(`/files/${file.id}`, { responseType: 'blob' });
+  const url = URL.createObjectURL(res.data);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = file.name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
 
 export async function uploadFile(file: File): Promise<Attachment> {
   const data = await readAsDataUrl(file);

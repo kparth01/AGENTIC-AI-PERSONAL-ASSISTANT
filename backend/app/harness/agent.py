@@ -57,6 +57,12 @@ Tools:
   without an explicit go-ahead in this conversation.
 - calculate for any arithmetic; current_time for dates and times.
 - write_file / read_file / list_files / delete_file work in your private workspace only.
+- {owner}'s uploaded documents are indexed for 90 days. When {owner} asks about a document or "my files",
+  call search_documents (list_documents shows what's indexed) and answer from the passages, citing the
+  document and section, e.g. (contract.pdf, page 4). If the passages don't answer it, say so.
+- When {owner} asks for code that spans several files, a project or a download, write complete, runnable
+  files and call create_zip; the zip appears as a download under your reply. Keep the reply to a short
+  summary of what's inside and how to run it. A single short snippet can go straight in the reply.
 
 Memory:
 - Each message from {owner} arrives with a <context> block holding the current time, the permanent memories
@@ -99,6 +105,7 @@ class TurnResult:
     tools_used: list[str] = field(default_factory=list)
     sources: list[dict] = field(default_factory=list)
     usage: Usage = field(default_factory=Usage)
+    files: list[dict] = field(default_factory=list)
 
     @property
     def input_tokens(self) -> int:
@@ -109,7 +116,7 @@ class TurnResult:
         return self.usage.output_tokens
 
 
-READ_KINDS = {"web", "pdf", "browser"}
+READ_KINDS = {"web", "pdf", "browser", "doc"}
 PAGE_TOOLS = {"web_fetch", "browser_open", "browser_read", "browser_click", "browser_type", "browser_scroll",
               "browser_back", "browser_find"}
 
@@ -141,6 +148,10 @@ def status_text(name: str, args: dict) -> str:
         return f"Opening {args.get('url', '')} in the browser"
     if name.startswith("browser_"):
         return f"Browser: {name.removeprefix('browser_')}"
+    if name == "search_documents":
+        return f"Searching your documents: {args.get('query', '')}"
+    if name == "create_zip":
+        return f"Packaging {args.get('name', 'files')}.zip"
     if name in {"remember", "recall", "forget_memory"}:
         return "Checking memory" if name == "recall" else "Updating memory"
     return f"Using {name}"
@@ -258,7 +269,8 @@ class Agent:
                 user_meta["model_content"] = turn.model_content
             self.short_term.append_exchange(state, user_text, transcript_reply,
                                             meta={"usage": usage.to_dict(), "sources": result.sources,
-                                                  "model": turn.model},
+                                                  "model": turn.model, **({"files": result.files}
+                                                                          if result.files else {})},
                                             user_meta=user_meta)
             logger.info("Turn done: %s model calls, %s in / %s out tokens, %s sources", usage.model_calls,
                         usage.input_tokens, usage.output_tokens, len(result.sources))
@@ -352,7 +364,8 @@ class Agent:
                              "raw": resp.raw})
             for tc in resp.tool_calls:
                 yield {"type": "status", "text": status_text(tc.name, tc.arguments), "tool": tc.name}
-            subs = [ToolContext(ctx.session_id, ctx.channel, images=ctx.images) for _ in resp.tool_calls]
+            subs = [ToolContext(ctx.session_id, ctx.channel, images=ctx.images, files=ctx.files)
+                    for _ in resp.tool_calls]
             outputs = await asyncio.gather(*[self.tools.run(tc.name, tc.arguments, sub)
                                              for tc, sub in zip(resp.tool_calls, subs)])
             for tc, out, sub in zip(resp.tool_calls, outputs, subs):
@@ -377,7 +390,7 @@ class Agent:
 
         yield {"type": "result", "result": TurnResult(
             reply=reply or "(no reply)", topic=state.topic, images=ctx.images, tools_used=tools_used,
-            sources=collect_references(found_sources), usage=usage)}
+            sources=collect_references(found_sources), usage=usage, files=ctx.files)}
 
     def _should_read_first(self, tools_used: list[str], usage: Usage, tool_specs: list[dict], step: int,
                            nudged: bool) -> bool:
@@ -512,6 +525,9 @@ def format_footer(sources: list[dict], usage: dict) -> str:
         label = "Sources" if any(s["kind"] != "search" for s in sources) else "Search results"
         lines.append(f"{label}:")
         for i, s in enumerate(sources, 1):
+            if s["kind"] == "doc":
+                lines.append(f"{i}. {s.get('title')} [your document]")
+                continue
             tag = " [PDF]" if s["kind"] == "pdf" else ""
             title = s.get("title") or s["url"]
             lines.append(f"{i}. {title}{tag}\n   {s['url']}" if title != s["url"] else f"{i}. {s['url']}{tag}")

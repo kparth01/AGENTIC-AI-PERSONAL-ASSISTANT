@@ -12,7 +12,7 @@ import Rating from '@mui/material/Rating';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutlined';
 import api, { clearAccessKey, errorText, getAccessKey } from '../api';
 import { BRAND } from '../theme';
-import type { AppSettings, Memory, ModelInfo } from '../types/models';
+import type { AppSettings, IndexedDocument, Memory, ModelInfo } from '../types/models';
 
 function Page({ title, subtitle, children }: { title: string, subtitle: string, children: ReactNode }) {
   return (
@@ -164,6 +164,50 @@ export function MemoryPage() {
             <Tooltip title="Forget">
               <IconButton size="small" aria-label={`Forget: ${m.content}`}
                 onClick={() => api.delete(`/memories/${m.id}`).then(load).catch((err) => setError(errorText(err)))}>
+                <DeleteOutlineIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          </Box>
+        ))}
+      </Card>
+    </Page>
+  );
+}
+
+const day = (iso: string | null) => (iso ? new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' }) : '');
+
+export function DocumentsPage() {
+  const [docs, setDocs] = useState<IndexedDocument[] | null>(null);
+  const [days, setDays] = useState(90);
+  const [error, setError] = useState('');
+
+  const load = () => api.get('/documents').then((r) => { setDocs(r.data.documents); setDays(r.data.retentionDays); })
+    .catch((err) => setError(errorText(err)));
+  useEffect(() => { load(); }, []);
+
+  return (
+    <Page title="Documents"
+      subtitle={`Files you attach in a chat are indexed so Jarvis can answer from them in any chat. Each is deleted automatically ${days} days after it was added.`}>
+      {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>{error}</Alert>}
+      <Card title={docs ? `${docs.length} document${docs.length === 1 ? '' : 's'}` : 'Documents'}>
+        {docs === null && <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Loading...</Typography>}
+        {docs?.length === 0 && (
+          <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>
+            Nothing indexed yet. Attach a PDF, text or code file in a chat with the + button.
+          </Typography>
+        )}
+        {docs?.map((d) => (
+          <Box key={d.documentId} sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 1.25,
+            borderTop: `1px solid ${BRAND.border}`, '&:first-of-type': { borderTop: 'none', pt: 0 } }}>
+            <Box sx={{ flex: 1, minWidth: 0 }}>
+              <Typography sx={{ fontSize: 15, wordBreak: 'break-all' }}>{d.name}</Typography>
+              <Typography sx={{ fontSize: 12.5, color: 'text.secondary' }}>
+                {d.chunks} passage{d.chunks === 1 ? '' : 's'} · added {day(d.createdAt)} · deleted on {day(d.expiresAt)}
+              </Typography>
+            </Box>
+            <Tooltip title="Delete now">
+              <IconButton size="small" aria-label={`Delete ${d.name}`}
+                onClick={() => api.delete(`/documents/${d.documentId}`).then(load).catch((err) => setError(errorText(err)))}>
                 <DeleteOutlineIcon fontSize="small" />
               </IconButton>
             </Tooltip>

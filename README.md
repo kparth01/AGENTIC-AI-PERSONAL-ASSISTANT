@@ -119,6 +119,24 @@ Same routes as the JARVIS UI (`/chat`, plus the streaming `/chat/stream`, `/add-
 A search that returns no results is an error, not an empty success. After an empty search the
 agent must read one or two likely pages with `web_fetch` before telling you it found nothing.
 
+## Documents (RAG) and code downloads (v9)
+
+- **Documents.** Every text, code or PDF file attached in a web chat is split into passages of about
+  1,500 characters, tagged with its section (Markdown heading and/or PDF page), embedded with OpenAI
+  `text-embedding-3-small` at 512 dimensions (`EMBEDDING_MODEL`, `EMBEDDING_DIMENSIONS`), and stored in
+  the app's own database (`documents` and `document_chunks` tables). No vector service is added: search
+  is cosine similarity in numpy. The assistant's `search_documents` tool answers from them in any chat
+  and cites the document and section; `list_documents` shows what's indexed.
+- **90-day retention.** Documents, passages and vectors are deleted `RAG_RETENTION_DAYS` (90) days after
+  they were added: at startup, once a day, and before every search. The Documents page in the web app
+  lists each file with its deletion date and can delete one now (`GET /documents`,
+  `DELETE /documents/{id}`).
+- **Code as a zip.** For multi-file code the assistant calls `create_zip`; the zip is stored in the
+  database and shown as a download button under the reply (`GET /files/{id}`), and sent as a document on
+  Telegram. Limits: 300 files, 10 MB.
+- Embeddings use `OPENAI_API_KEY` even when the chat model is Anthropic; without it, uploads still work
+  in the chat but aren't indexed.
+
 ## Not carried over from JARVIS
 
 - Local Whisper and Coqui TTS: too heavy for a small Railway service. Telegram voice notes use OpenAI transcription instead.

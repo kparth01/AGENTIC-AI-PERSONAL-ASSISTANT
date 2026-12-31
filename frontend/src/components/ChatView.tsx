@@ -85,7 +85,7 @@ function AssistantBubble({ m, streaming, status }: { m: Message, streaming?: boo
             <Box key={i} component="img" src={src} alt={`Screenshot ${i + 1}`}
               sx={{ display: 'block', maxWidth: '100%', borderRadius: 2, mt: 1, border: `1px solid ${BRAND.border}` }} />
           ))}
-          {!streaming && <ReplyMeta sources={m.sources} usage={m.usage} />}
+          {!streaming && <ReplyMeta sources={m.sources} usage={m.usage} files={m.files} />}
         </Box>
         {!streaming && m.content && !m.failed && (
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5, mt: 0.25, color: 'text.secondary' }}>

@@ -11,6 +11,7 @@ import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
 import CreateNewFolderOutlinedIcon from '@mui/icons-material/CreateNewFolderOutlined';
 import SearchIcon from '@mui/icons-material/Search';
 import PsychologyOutlinedIcon from '@mui/icons-material/PsychologyOutlined';
+import DescriptionOutlinedIcon from '@mui/icons-material/DescriptionOutlined';
 import SettingsOutlinedIcon from '@mui/icons-material/SettingsOutlined';
 import FolderOutlinedIcon from '@mui/icons-material/FolderOutlined';
 import MoreHorizIcon from '@mui/icons-material/MoreHoriz';
@@ -44,6 +45,7 @@ interface Props {
   onNewProject: () => void
   onSearch: () => void
   onMemory: () => void
+  onDocuments: () => void
   onSettings: () => void
   onSelectChat: (id: string) => void
   onSelectProject: (id: string) => void
@@ -153,6 +155,8 @@ export default function Sidebar(props: Props) {
           onClick={props.onSearch} />
         <NavItem collapsed={collapsed} icon={<PsychologyOutlinedIcon />} label="Memory" onClick={props.onMemory}
           active={view === 'memory'} />
+        <NavItem collapsed={collapsed} icon={<DescriptionOutlinedIcon />} label="Documents" onClick={props.onDocuments}
+          active={view === 'documents'} />
         <NavItem collapsed={collapsed} icon={<SettingsOutlinedIcon />} label="Settings"
           onClick={props.onSettings} active={view === 'settings'} />
       </Box>

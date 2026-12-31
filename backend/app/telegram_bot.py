@@ -230,6 +230,8 @@ class TelegramBot:
 
         for img in result.images[:5]:
             await self.send_photo(chat_id, img)
+        for f in result.files[:5]:
+            await self.send_file(chat_id, f["id"])
         footer = format_footer(result.sources, result.usage.to_dict())
         chunks = split_message(f"{result.reply}\n\n{footer}")
         if message_id is not None:
@@ -261,6 +263,11 @@ class TelegramBot:
     async def send_photo(self, chat_id, b64_png: str) -> None:
         await self.call("sendPhoto", data={"chat_id": str(chat_id)},
                         files={"photo": ("screenshot.png", base64.b64decode(b64_png), "image/png")})
+
+    async def send_file(self, chat_id, file_id: str) -> None:
+        f = self.agent.files.get(file_id) if getattr(self.agent, "files", None) else None
+        if f is not None:
+            await self.call("sendDocument", data={"chat_id": str(chat_id)}, files={"document": (f.name, f.data, f.mime)})
 
     async def _transcribe(self, media: dict) -> str:
         if not os.getenv("OPENAI_API_KEY"):

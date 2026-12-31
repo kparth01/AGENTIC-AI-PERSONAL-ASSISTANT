@@ -14,6 +14,8 @@ class ToolContext:
     # Web pages / PDFs a tool read, or search results it found: {"kind", "title", "url"}.
     # kind is "web", "pdf" or "browser" for pages read, "search" for search results.
     sources: list[dict] = field(default_factory=list)
+    # Files made for download this turn (e.g. a zip of generated code): {"id", "name", "mime", "size"}.
+    files: list[dict] = field(default_factory=list)
 
     def add_source(self, kind: str, url: str, title: str = "") -> None:
         self.sources.append({"kind": kind, "url": url, "title": (title or url).strip()[:200]})
