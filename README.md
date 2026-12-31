@@ -152,6 +152,33 @@ agent must read one or two likely pages with `web_fetch` before telling you it f
   It needs `DATABASE_URL` (reference to Postgres) and `API_URL` (the API's public URL).
 - Runs missed by more than 2 hours (service stopped) are skipped, not run late.
 
+## Mobile app for iPhone and Android (v11)
+
+`mobile/` is a React Native app built with Expo (SDK 58). It uses the web UI's theme and covers
+Chats (with streaming replies, attachments and file downloads), Documents, Scheduled and Settings.
+It talks to the same Railway API using the same access key, which it keeps in the phone's secure
+storage (Keychain on iPhone, Keystore on Android). It needs no new Railway service.
+
+Run it in Expo Go (free, no developer account needed):
+
+1. Install **Expo Go** from the App Store or Play Store.
+2. On a computer: `cd mobile && npm install && npx expo start --tunnel`.
+3. On an iPhone, scan the QR code with the Camera app. On Android, scan it from inside Expo Go.
+   Or open the printed `exp://` link on the phone.
+4. Enter your access key. The server URL defaults to the Railway API.
+
+The computer has to keep running `expo start` while you use the app this way. If you want a
+link that works without the computer, publish with EAS Update (`npx eas-cli@latest update`).
+That needs a free Expo account.
+
+To publish to the app stores:
+- **iPhone:** an Apple Developer account ($99/year). Then run `npx eas-cli@latest build -p ios` and
+  `npx eas-cli@latest submit -p ios`. App Store review is required, or use TestFlight for personal use.
+- **Android:** a Google Play developer account ($25 once). Then run `npx eas-cli@latest build -p android`
+  and `submit -p android`. You can also sideload the APK that a `preview` build produces, with no account.
+
+Check the code: `cd mobile && npx tsc --noEmit`.
+
 ## Not carried over from JARVIS
 
 - Local Whisper and Coqui TTS: too heavy for a small Railway service. Telegram voice notes use OpenAI transcription instead.
