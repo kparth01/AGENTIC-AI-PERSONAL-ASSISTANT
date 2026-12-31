@@ -264,6 +264,26 @@ class TelegramBot:
         await self.call("sendPhoto", data={"chat_id": str(chat_id)},
                         files={"photo": ("screenshot.png", base64.b64decode(b64_png), "image/png")})
 
+    async def send_result(self, chat_id, header: str, result) -> bool:
+        """Post a finished turn (a scheduled task's reply) with its images, files and sources."""
+        footer = format_footer(result.sources, result.usage.to_dict())
+        ok = True
+        for i, chunk in enumerate(split_message(f"{header}\n\n{result.reply}\n\n{footer}")):
+            data = await self.call("sendMessage", json={"chat_id": chat_id, "text": chunk, "parse_mode": "Markdown",
+                                                        "link_preview_options": {"is_disabled": True}})
+            if not data.get("ok"):
+                data = await self.call("sendMessage", json={"chat_id": chat_id, "text": chunk})
+            ok = ok and bool(data.get("ok"))
+            if not ok:
+                logger.warning("Telegram refused a scheduled message for %s: %s", chat_id,
+                               str(data.get("description", ""))[:200])
+                return False
+        for img in result.images[:5]:
+            await self.send_photo(chat_id, img)
+        for f in result.files[:5]:
+            await self.send_file(chat_id, f["id"])
+        return ok
+
     async def send_file(self, chat_id, file_id: str) -> None:
         f = self.agent.files.get(file_id) if getattr(self.agent, "files", None) else None
         if f is not None:

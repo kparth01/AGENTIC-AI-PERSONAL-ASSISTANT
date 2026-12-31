@@ -90,6 +90,21 @@ export interface GeneratedFile {
   size: number
 }
 
+export interface ScheduledTask {
+  scheduleId: string
+  title: string
+  prompt: string
+  cron: string
+  when: string
+  timezone: string
+  enabled: boolean
+  deliverTo: string
+  sessionId: string
+  nextRunAt: string | null
+  lastRunAt: string | null
+  lastStatus: string
+}
+
 export interface IndexedDocument {
   documentId: string
   name: string

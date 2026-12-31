@@ -22,12 +22,14 @@ from .harness.memory import LongTermMemory, ShortTermMemory
 from .harness.model_registry import get_spec
 from .library import AttachmentError, Attachments, Projects, UISettings
 from .llm import make_llm
+from .scheduler import Schedules
 from .rag import DocumentStore, FileStore, OpenAIEmbedder, RagError, purge_daily
 from .telegram_bot import TelegramBot
 from .tools.basic import make_basic_tools
 from .tools.browser import BrowserManager, make_browser_tools
 from .tools.memory_tools import make_memory_tools
 from .tools.rag_tools import make_rag_tools
+from .tools.schedule_tools import make_schedule_tools
 from .tools.registry import ToolRegistry
 from .tools.web import make_web_tools
 
@@ -70,6 +72,9 @@ def build_agent() -> tuple[Agent, BrowserManager | None]:
                               settings.rag_retention_days)
     files = FileStore()
     tools.extend(make_rag_tools(documents, files))
+    schedules = Schedules(settings.owner_timezone)
+    tools.extend(make_schedule_tools(schedules, lambda title: short_term.create_session(
+        topic=f"Scheduled: {title}"[:255]).session_id))
     browser = None
     if settings.browser_enabled:
         browser = BrowserManager(settings.browser_idle_seconds, settings.browser_allow_private_hosts)
@@ -77,7 +82,7 @@ def build_agent() -> tuple[Agent, BrowserManager | None]:
     ui_settings = UISettings({"owner_name": settings.owner_name, "default_model": settings.main_model})
     agent = Agent(settings, make_llm(settings), tools, short_term, long_term, ui_settings=ui_settings,
                   projects=Projects(), attachments=Attachments(settings.max_upload_mb * 1024 * 1024))
-    agent.documents, agent.files = documents, files
+    agent.documents, agent.files, agent.schedules = documents, files, schedules
     return agent, browser
 
 
@@ -94,11 +99,74 @@ async def lifespan(app: FastAPI):
                 settings.llm_provider, agent.spec.context_window, settings.context_max_input_tokens)
     await telegram.start()
     purger = asyncio.create_task(purge_daily(agent.documents))  # also purges right away
+    ticker = asyncio.create_task(schedule_loop(app))
     yield
     purger.cancel()
+    ticker.cancel()
     await telegram.stop()
     if browser:
         await browser.shutdown()
+
+
+# ---- scheduled tasks ----------------------------------------------------------------------
+_running: set[asyncio.Task] = set()
+
+
+async def run_schedule(app: FastAPI, s: dict) -> str:
+    """Run one occurrence: the agent does the task in the schedule's chat; the reply goes to Telegram."""
+    agent: Agent = app.state.agent
+    telegram: TelegramBot = app.state.telegram
+    session_id = s["sessionId"]
+    if not agent.short_term.exists(session_id):  # its chat was deleted: start a new one
+        session_id = agent.short_term.create_session(topic=f"Scheduled: {s['title']}"[:255]).session_id
+        from .db import Schedule, SessionLocal
+        with SessionLocal() as db:
+            row = db.query(Schedule).filter(Schedule.schedule_id == s["scheduleId"]).one_or_none()
+            if row is not None:
+                row.session_id = session_id
+                db.commit()
+    text = (f"[Scheduled task \"{s['title']}\" ({s['when']}, {s['timezone']}) is running now. Do it and reply "
+            f"with the result for {agent._ui('owner_name') or 'the owner'}; nobody is here to answer questions, so "
+            f"don't ask any.]\n\n{s['prompt']}")
+    result = await agent.run_turn(session_id, text, channel="schedule", disabled_tools=["schedules"])
+    target = s["deliverTo"] or (settings.telegram_allowed_user_ids[0] if settings.telegram_allowed_user_ids else "")
+    if not telegram.enabled or not target:
+        return "done; saved in the web chat (Telegram isn't set up: set TELEGRAM_ALLOWED_USER_IDS)"
+    sent = await telegram.send_result(target, f"⏰ {s['title']}", result)
+    return f"sent to Telegram {target}" if sent else f"done, but Telegram refused the message to {target}"
+
+
+async def run_due(app: FastAPI) -> int:
+    agent: Agent = app.state.agent
+    started = 0
+    for s, run_now in agent.schedules.claim_due():
+        if not run_now:
+            continue
+
+        async def one(s=s):
+            try:
+                status = await run_schedule(app, s)
+            except Exception as exc:  # noqa: BLE001 - recorded on the schedule
+                logger.exception("Scheduled task %s failed", s["scheduleId"])
+                status = f"failed: {type(exc).__name__}"
+            agent.schedules.record(s["scheduleId"], status)
+            logger.info("Scheduled task %s: %s", s["scheduleId"], status)
+
+        task = asyncio.create_task(one())
+        _running.add(task)
+        task.add_done_callback(_running.discard)
+        started += 1
+    return started
+
+
+async def schedule_loop(app: FastAPI) -> None:
+    """While the API is awake, check for due schedules every minute (the cron job covers sleep)."""
+    while True:
+        try:
+            await run_due(app)
+        except Exception:  # noqa: BLE001 - keep the loop alive
+            logger.exception("Schedule check failed")
+        await asyncio.sleep(60)
 
 
 app = FastAPI(title="Agentic AI Personal Assistant", lifespan=lifespan)
@@ -188,6 +256,13 @@ async def telegram_webhook(request: Request,
         raise HTTPException(status_code=403)
     bot.dispatch(await request.json())
     return {"ok": True}
+
+
+@app.post("/cron/tick")
+async def cron_tick(request: Request):
+    """Called by the Railway cron job when a schedule is due. Takes no input and only starts schedules that
+    are due (each occurrence once), so it needs no key."""
+    return {"started": await run_due(request.app)}
 
 
 # ---- web UI API (same routes the JARVIS UI uses) ------------------------------------
@@ -435,6 +510,31 @@ async def list_documents(request: Request):
 async def delete_document(document_id: str, request: Request):
     if not agent_of(request).documents.delete(document_id):
         raise HTTPException(status_code=404, detail="Document not found")
+    return {"deleted": True}
+
+
+class SchedulePatch(BaseModel):
+    enabled: bool
+
+
+@app.get("/schedules", dependencies=[Depends(require_key)])
+async def list_schedules(request: Request):
+    return {"schedules": agent_of(request).schedules.list(), "timezone": settings.owner_timezone,
+            "telegramTarget": bool(settings.telegram_allowed_user_ids) and request.app.state.telegram.enabled}
+
+
+@app.patch("/schedules/{schedule_id}", dependencies=[Depends(require_key)])
+async def patch_schedule(schedule_id: str, body: SchedulePatch, request: Request):
+    updated = agent_of(request).schedules.set_enabled(schedule_id, body.enabled)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Schedule not found")
+    return updated
+
+
+@app.delete("/schedules/{schedule_id}", dependencies=[Depends(require_key)])
+async def delete_schedule(schedule_id: str, request: Request):
+    if not agent_of(request).schedules.delete(schedule_id):
+        raise HTTPException(status_code=404, detail="Schedule not found")
     return {"deleted": True}
 
 

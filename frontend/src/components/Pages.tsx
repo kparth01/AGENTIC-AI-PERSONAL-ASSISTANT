@@ -9,10 +9,11 @@ import IconButton from '@mui/material/IconButton';
 import Tooltip from '@mui/material/Tooltip';
 import Chip from '@mui/material/Chip';
 import Rating from '@mui/material/Rating';
+import Switch from '@mui/material/Switch';
 import DeleteOutlineIcon from '@mui/icons-material/DeleteOutlined';
 import api, { clearAccessKey, errorText, getAccessKey } from '../api';
 import { BRAND } from '../theme';
-import type { AppSettings, IndexedDocument, Memory, ModelInfo } from '../types/models';
+import type { AppSettings, IndexedDocument, Memory, ModelInfo, ScheduledTask } from '../types/models';
 
 function Page({ title, subtitle, children }: { title: string, subtitle: string, children: ReactNode }) {
   return (
@@ -208,6 +209,61 @@ export function DocumentsPage() {
             <Tooltip title="Delete now">
               <IconButton size="small" aria-label={`Delete ${d.name}`}
                 onClick={() => api.delete(`/documents/${d.documentId}`).then(load).catch((err) => setError(errorText(err)))}>
+                <DeleteOutlineIcon fontSize="small" />
+              </IconButton>
+            </Tooltip>
+          </Box>
+        ))}
+      </Card>
+    </Page>
+  );
+}
+
+const at = (iso: string | null) => (iso ? new Date(iso).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '');
+
+export function SchedulesPage({ onOpenChat }: { onOpenChat: (id: string) => void }) {
+  const [items, setItems] = useState<ScheduledTask[] | null>(null);
+  const [tz, setTz] = useState('');
+  const [telegram, setTelegram] = useState(true);
+  const [error, setError] = useState('');
+
+  const load = () => api.get('/schedules').then((r) => { setItems(r.data.schedules); setTz(r.data.timezone); setTelegram(r.data.telegramTarget); })
+    .catch((err) => setError(errorText(err)));
+  useEffect(() => { load(); }, []);
+  const fail = (err: any) => setError(errorText(err));
+
+  return (
+    <Page title="Scheduled tasks"
+      subtitle={`Ask in any chat, e.g. "every weekday at 9 send me AI news". Times are ${tz || 'local'}; results go to your Telegram and to the task's own chat.`}>
+      {error && <Alert severity="error" sx={{ mb: 2 }} onClose={() => setError('')}>{error}</Alert>}
+      {!telegram && (
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          Telegram delivery isn't set up: set TELEGRAM_ALLOWED_USER_IDS on the API service. Results are still saved in each task's chat.
+        </Alert>
+      )}
+      <Card title={items ? `${items.length} task${items.length === 1 ? '' : 's'}` : 'Tasks'}>
+        {items === null && <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>Loading...</Typography>}
+        {items?.length === 0 && (
+          <Typography sx={{ fontSize: 14, color: 'text.secondary' }}>No scheduled tasks yet.</Typography>
+        )}
+        {items?.map((s) => (
+          <Box key={s.scheduleId} sx={{ display: 'flex', alignItems: 'center', gap: 1.5, py: 1.25,
+            borderTop: `1px solid ${BRAND.border}`, '&:first-of-type': { borderTop: 'none', pt: 0 } }}>
+            <Box sx={{ flex: 1, minWidth: 0, cursor: 'pointer' }} onClick={() => onOpenChat(s.sessionId)}>
+              <Typography sx={{ fontSize: 15 }}>{s.title}</Typography>
+              <Typography sx={{ fontSize: 12.5, color: 'text.secondary' }}>
+                {s.when}{s.deliverTo ? ` · to ${s.deliverTo}` : ''}
+                {s.enabled ? ` · next ${at(s.nextRunAt)}` : ' · paused'}
+                {s.lastStatus ? ` · last: ${s.lastStatus}` : ''}
+              </Typography>
+            </Box>
+            <Tooltip title={s.enabled ? 'Pause' : 'Resume'}>
+              <Switch size="small" checked={s.enabled} slotProps={{ input: { 'aria-label': `${s.enabled ? 'Pause' : 'Resume'} ${s.title}` } }}
+                onChange={(e) => api.patch(`/schedules/${s.scheduleId}`, { enabled: e.target.checked }).then(load).catch(fail)} />
+            </Tooltip>
+            <Tooltip title="Delete">
+              <IconButton size="small" aria-label={`Delete ${s.title}`}
+                onClick={() => api.delete(`/schedules/${s.scheduleId}`).then(load).catch(fail)}>
                 <DeleteOutlineIcon fontSize="small" />
               </IconButton>
             </Tooltip>

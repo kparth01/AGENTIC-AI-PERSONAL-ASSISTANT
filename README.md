@@ -137,6 +137,21 @@ agent must read one or two likely pages with `web_fetch` before telling you it f
 - Embeddings use `OPENAI_API_KEY` even when the chat model is Anthropic; without it, uploads still work
   in the chat but aren't indexed.
 
+## Scheduled tasks (v10)
+
+- Ask in the web app or on Telegram, e.g. "every weekday at 9 send me AI news". The assistant saves a
+  5-field cron schedule in `OWNER_TIMEZONE` (Asia/Singapore) in the `schedules` table. At each time it
+  runs the task with all its tools in the schedule's own chat and posts the reply to Telegram: the chat
+  the schedule was made from, the first ID in `TELEGRAM_ALLOWED_USER_IDS`, or a channel (`@name` or
+  `-100...`) where the bot is an admin. Manage them in chat (list / pause / resume / delete) or on the
+  Scheduled page.
+- **Waking a sleeping API.** While the API is awake it checks every minute. When it sleeps, the
+  `assistant-cron` Railway service (same image, start command `python -m app.cron_tick`, cron
+  `*/5 * * * *`) reads the schedules table and calls `POST /cron/tick` only if something is due, so the
+  API isn't woken for nothing. `/cron/tick` takes no input and only starts due occurrences, each once.
+  It needs `DATABASE_URL` (reference to Postgres) and `API_URL` (the API's public URL).
+- Runs missed by more than 2 hours (service stopped) are skipped, not run late.
+
 ## Not carried over from JARVIS
 
 - Local Whisper and Coqui TTS: too heavy for a small Railway service. Telegram voice notes use OpenAI transcription instead.

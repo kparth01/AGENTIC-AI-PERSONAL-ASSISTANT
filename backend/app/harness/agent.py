@@ -63,6 +63,9 @@ Tools:
 - When {owner} asks for code that spans several files, a project or a download, write complete, runnable
   files and call create_zip; the zip appears as a download under your reply. Keep the reply to a short
   summary of what's inside and how to run it. A single short snippet can go straight in the reply.
+- schedule_task saves recurring tasks ("every weekday at 9 send me AI news"); the results go to {owner}'s
+  Telegram. list_schedules / pause_schedule / resume_schedule / delete_schedule manage them. Confirm the
+  time you understood in plain words (e.g. "weekdays at 09:00 Singapore time").
 
 Memory:
 - Each message from {owner} arrives with a <context> block holding the current time, the permanent memories
@@ -81,7 +84,8 @@ READ_FIRST_NOTE = (
     "result, or a likely source such as a Wikipedia article, an official site or a news RSS feed. If a page is "
     "blocked, try the next one. Then answer with what you found.]")
 
-TOOL_GROUPS = {"web_search": "web", "web_fetch": "web"}
+TOOL_GROUPS = {"web_search": "web", "web_fetch": "web", "schedule_task": "schedules", "list_schedules": "schedules",
+               "pause_schedule": "schedules", "resume_schedule": "schedules", "delete_schedule": "schedules"}
 
 
 def tool_group(name: str) -> str:
@@ -150,6 +154,8 @@ def status_text(name: str, args: dict) -> str:
         return f"Browser: {name.removeprefix('browser_')}"
     if name == "search_documents":
         return f"Searching your documents: {args.get('query', '')}"
+    if name == "schedule_task":
+        return f"Scheduling {args.get('title', 'a task')}"
     if name == "create_zip":
         return f"Packaging {args.get('name', 'files')}.zip"
     if name in {"remember", "recall", "forget_memory"}:

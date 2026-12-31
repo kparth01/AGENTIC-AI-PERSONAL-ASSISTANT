@@ -26,13 +26,13 @@ import Sidebar, { ChatMenu } from './components/Sidebar';
 import ChatView from './components/ChatView';
 import type { ComposerSend } from './components/Composer';
 import { ConfirmDialog, MoveMenu, ProjectDialog, PromptDialog, SearchDialog, when } from './components/Dialogs';
-import { DocumentsPage, MemoryPage, SettingsPage } from './components/Pages';
+import { DocumentsPage, MemoryPage, SchedulesPage, SettingsPage } from './components/Pages';
 import AccessKeyDialog from './components/AccessKeyDialog';
 import Logo from './components/layouts/Logo';
 import { BRAND } from './theme';
 import type { AppSettings, ChatSummary, Message, ModelInfo, Project } from './types/models';
 
-type View = 'chat' | 'project' | 'memory' | 'documents' | 'settings';
+type View = 'chat' | 'project' | 'memory' | 'documents' | 'schedules' | 'settings';
 type Gate = 'checking' | 'key' | 'unconfigured' | 'open';
 
 const COLLAPSE_KEY = 'assistant-sidebar-collapsed';
@@ -289,6 +289,7 @@ export default function App() {
       onSearch={() => { setSearchOpen(true); closeDrawer(); }}
       onMemory={() => showPage('memory')}
       onDocuments={() => showPage('documents')}
+      onSchedules={() => showPage('schedules')}
       onSettings={() => showPage('settings')}
       onSelectChat={openChat}
       onSelectProject={(id) => newChat(id)}
@@ -426,6 +427,7 @@ export default function App() {
         )}
         {view === 'memory' && <MemoryPage />}
         {view === 'documents' && <DocumentsPage />}
+        {view === 'schedules' && <SchedulesPage onOpenChat={openChat} />}
         {view === 'settings' && (
           <SettingsPage models={models} settings={settings} status={status}
             onSaved={(s) => { setSettings(s); setDefaultModel(s.default_model); setToast({ text: 'Settings saved', severity: 'success' }); }}
