@@ -30,7 +30,7 @@ from .tools.web import make_web_tools
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 # httpx logs every request URL at INFO, and Telegram's URLs carry the bot token.
-for noisy in ("httpx", "httpcore"):
+for noisy in ("httpx", "httpcore", "httpx2"):
     logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
@@ -59,7 +59,9 @@ def build_agent() -> tuple[Agent, BrowserManager | None]:
     long_term = LongTermMemory()
     tools = ToolRegistry()
     tools.extend(make_basic_tools(settings.workspace_dir, settings.owner_timezone))
-    tools.extend(make_web_tools(settings.searxng_url, settings.browser_allow_private_hosts))
+    tools.extend(make_web_tools(settings.searxng_url, settings.browser_allow_private_hosts,
+                                brave_key=settings.brave_search_api_key, tavily_key=settings.tavily_api_key,
+                                exa_key=settings.exa_api_key))
     tools.extend(make_memory_tools(long_term, short_term))
     browser = None
     if settings.browser_enabled:

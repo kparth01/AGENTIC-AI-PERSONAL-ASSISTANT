@@ -106,6 +106,19 @@ Same routes as the JARVIS UI (`/chat`, plus the streaming `/chat/stream`, `/add-
 - Replies stream with Markdown. Sources and the token line appear under each reply.
 - Shortcuts: ⌘/Ctrl+K to search, ⌘/Ctrl+Shift+O for a new chat, ⌘/Ctrl+Shift+E for a new project.
 
+## Web search (v8)
+
+`web_search` tries each backend in turn and uses the first one that returns results:
+
+1. **Exa** (default) through its hosted MCP endpoint `https://mcp.exa.ai/mcp`. Works with no key;
+   set `EXA_API_KEY` to lift the free rate limit.
+2. **SearXNG**, the fallback, if `SEARXNG_URL` points at an instance (none is set up by default).
+3. Brave Search API (`BRAVE_SEARCH_API_KEY`) and Tavily (`TAVILY_API_KEY`), if their keys are set.
+4. Bing, scraped, as a last resort. DuckDuckGo is not used: it answers servers with a bot check.
+
+A search that returns no results is an error, not an empty success. After an empty search the
+agent must read one or two likely pages with `web_fetch` before telling you it found nothing.
+
 ## Not carried over from JARVIS
 
 - Local Whisper and Coqui TTS: too heavy for a small Railway service. Telegram voice notes use OpenAI transcription instead.

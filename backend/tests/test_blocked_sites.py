@@ -38,7 +38,7 @@ def sites(monkeypatch):
                 {"title": "New movies this week", "url": "https://news.example/movies", "snippet": "this week"}]
 
     monkeypatch.setattr(web, "download", fake_download)
-    monkeypatch.setattr(web, "_search_duckduckgo", fake_search)
+    monkeypatch.setattr(web, "_search_exa", lambda key, query: fake_search(query))
     reg = ToolRegistry()
     reg.extend(web.make_web_tools())
     return reg, calls

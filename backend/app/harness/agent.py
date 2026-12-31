@@ -69,6 +69,12 @@ Memory:
 """
 
 
+READ_FIRST_NOTE = (
+    "[Harness note: you searched but haven't read any page in this turn. Before you answer, and above all "
+    "before you say you couldn't find something, read one or two promising pages with web_fetch: a search "
+    "result, or a likely source such as a Wikipedia article, an official site or a news RSS feed. If a page is "
+    "blocked, try the next one. Then answer with what you found.]")
+
 TOOL_GROUPS = {"web_search": "web", "web_fetch": "web"}
 
 
@@ -301,6 +307,7 @@ class Agent:
         found_sources: list[dict] = []
         turn_start = len(messages) - 1
         reply = ""
+        nudged = False
 
         for step in range(self.settings.max_agent_steps):
             estimated = budget.fixed + context.estimate_messages(messages)
@@ -321,6 +328,15 @@ class Agent:
             assert resp is not None
             context.observe(estimated, resp.input_tokens)
             usage.add(resp)
+
+            if not resp.tool_calls and self._should_read_first(tools_used, usage, tool_specs, step, nudged):
+                # Searched but read nothing: one nudge to read a page before answering (or giving up).
+                nudged = True
+                if streamed:
+                    yield {"type": "reset"}
+                messages.append({"role": "assistant", "content": resp.text, "raw": resp.raw})
+                messages.append({"role": "user", "content": READ_FIRST_NOTE})
+                continue
 
             if not resp.tool_calls:
                 reply = resp.text.strip()
@@ -362,6 +378,12 @@ class Agent:
         yield {"type": "result", "result": TurnResult(
             reply=reply or "(no reply)", topic=state.topic, images=ctx.images, tools_used=tools_used,
             sources=collect_references(found_sources), usage=usage)}
+
+    def _should_read_first(self, tools_used: list[str], usage: Usage, tool_specs: list[dict], step: int,
+                           nudged: bool) -> bool:
+        can_fetch = any(t["name"] == "web_fetch" for t in tool_specs)
+        return (not nudged and can_fetch and "web_search" in tools_used and usage.pages_read == 0
+                and step < self.settings.max_agent_steps - 2)
 
     def _account(self, tool: str, text: str, is_error: bool, sources: list[dict], usage: Usage,
                  context: ContextManager | None = None) -> None:

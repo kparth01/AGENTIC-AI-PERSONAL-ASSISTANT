@@ -10,9 +10,11 @@ import socket
 from urllib.parse import parse_qs, unquote, urljoin, urlparse
 
 import httpx
+import logging
 
 from .registry import Tool, ToolContext, ToolOutput, schema
 
+logger = logging.getLogger(__name__)
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130 Safari/537.36"
 
 
@@ -47,18 +49,108 @@ def html_to_text(raw: str) -> str:
     return re.sub(r"\n\s*\n+", "\n\n", text).strip()
 
 
+class SearchError(Exception):
+    """A search backend answered with nothing usable (blocked, rate limited, error)."""
+
+
+EXA_MCP_URL = "https://mcp.exa.ai/mcp"
+
+
+def _parse_exa(body: str) -> list[dict]:
+    """Exa's MCP endpoint answers JSON-RPC, as plain JSON or as server-sent events, with text blocks
+    of 'Title: / URL: / Published: / Author: / Highlights:' per result."""
+    import json
+
+    body = body.strip()
+    msg = None
+    if body.startswith("{"):
+        msg = json.loads(body)
+    else:
+        for line in reversed([ln[5:].strip() for ln in body.splitlines() if ln.startswith("data:")]):
+            try:
+                msg = json.loads(line)
+                break
+            except ValueError:
+                continue
+    if not isinstance(msg, dict):
+        raise SearchError("unreadable response")
+    if msg.get("error"):
+        raise SearchError(str(msg["error"].get("message", msg["error"]) if isinstance(msg["error"], dict) else msg["error"])[:200])
+    result = msg.get("result") or {}
+    text = "\n".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
+    if result.get("isError"):
+        raise SearchError(text[:200] or "error")
+    try:  # some Exa versions return the API's JSON as text
+        data = json.loads(text)
+        return [{"title": x.get("title") or "", "url": x.get("url") or "",
+                 "snippet": (x.get("text") or x.get("summary") or " ".join(x.get("highlights") or []))[:500],
+                 "published": (x.get("publishedDate") or "")[:10]} for x in data.get("results", [])]
+    except (ValueError, AttributeError):
+        pass
+    out = []
+    for block in re.split(r"\n(?=Title:)", "\n" + text):
+        url = re.search(r"^URL:\s*(\S+)", block, re.M)
+        if not url:
+            continue
+        title = re.search(r"^Title:\s*(.*)$", block, re.M)
+        date = re.search(r"^Published(?: Date)?:\s*(\S+)", block, re.M)
+        body_m = re.search(r"^(?:Highlights|Text|Summary):\s*(.*)", block, re.M | re.S)
+        snippet = re.sub(r"\s+", " ", body_m.group(1)).strip() if body_m else ""
+        out.append({"title": title.group(1).strip() if title else "", "url": url.group(1),
+                    "snippet": snippet[:500], "published": date.group(1)[:10] if date and date.group(1)[:1].isdigit() else ""})
+    return out
+
+
+async def _search_exa(api_key: str, query: str) -> list[dict]:
+    """Exa's hosted MCP server: works without a key (rate limited); EXA_API_KEY lifts the limit."""
+    params = {"exaApiKey": api_key} if api_key else None
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "web_search_exa", "arguments": {"query": query, "numResults": 8}}}
+    async with httpx.AsyncClient(timeout=30) as client:
+        r = await client.post(EXA_MCP_URL, params=params, json=payload,
+                              headers={"Accept": "application/json, text/event-stream"})
+    if r.status_code != 200:
+        raise SearchError(f"HTTP {r.status_code}")
+    return _parse_exa(r.text)
+
+
+async def _search_brave(api_key: str, query: str) -> list[dict]:
+    async with httpx.AsyncClient(timeout=15) as client:
+        r = await client.get("https://api.search.brave.com/res/v1/web/search",
+                             params={"q": query, "count": 8},
+                             headers={"Accept": "application/json", "X-Subscription-Token": api_key})
+    if r.status_code != 200:
+        raise SearchError(f"HTTP {r.status_code}")
+    return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": html_to_text(x.get("description", ""))}
+            for x in (r.json().get("web") or {}).get("results", [])[:8]]
+
+
+async def _search_tavily(api_key: str, query: str) -> list[dict]:
+    async with httpx.AsyncClient(timeout=20) as client:
+        r = await client.post("https://api.tavily.com/search", json={"query": query, "max_results": 8},
+                              headers={"Authorization": f"Bearer {api_key}"})
+    if r.status_code != 200:
+        raise SearchError(f"HTTP {r.status_code}")
+    return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("content", "")[:400]}
+            for x in r.json().get("results", [])[:8]]
+
+
 async def _search_searxng(url: str, query: str) -> list[dict]:
     async with httpx.AsyncClient(timeout=15) as client:
         r = await client.get(url, params={"q": query, "format": "json", "language": "en"})
-        r.raise_for_status()
-        return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("content", "")}
-                for x in r.json().get("results", [])[:8]]
+    if r.status_code != 200:
+        raise SearchError(f"HTTP {r.status_code}")
+    return [{"title": x.get("title", ""), "url": x.get("url", ""), "snippet": x.get("content", "")}
+            for x in r.json().get("results", [])[:8]]
+
+
+def _looks_challenged(status: int, body: str) -> bool:
+    return status in (202, 403, 429) or bool(re.search(r"anomaly\.js|challenge-form|captcha", body[:20000], re.I))
 
 
 async def _search_duckduckgo(query: str) -> list[dict]:
     async with httpx.AsyncClient(timeout=15, headers={"User-Agent": UA}, follow_redirects=True) as client:
         r = await client.post("https://html.duckduckgo.com/html/", data={"q": query})
-        r.raise_for_status()
     results = []
     for block in re.findall(r'(?s)<div class="result results_links.*?</div>\s*</div>', r.text)[:8]:
         link = re.search(r'class="result__a" href="([^"]+)"[^>]*>(.*?)</a>', block, re.S)
@@ -70,7 +162,60 @@ async def _search_duckduckgo(query: str) -> list[dict]:
             href = unquote(parse_qs(urlparse(href).query).get("uddg", [href])[0])
         results.append({"title": html_to_text(link.group(2)), "url": href,
                         "snippet": html_to_text(snippet.group(1)) if snippet else ""})
+    if not results and _looks_challenged(r.status_code, r.text):
+        raise SearchError(f"bot check (HTTP {r.status_code})")
     return results
+
+
+def _bing_target(url: str) -> str:
+    """Bing wraps results in bing.com/ck/a?...&u=a1<base64url>; return the real address."""
+    if "bing.com/ck/a" not in url:
+        return url
+    import base64
+    from urllib.parse import parse_qs, urlparse
+
+    u = (parse_qs(urlparse(url).query).get("u") or [""])[0]
+    if u.startswith("a1"):
+        b64 = u[2:]
+        try:
+            target = base64.urlsafe_b64decode(b64 + "=" * (-len(b64) % 4)).decode()
+            if target.startswith(("http://", "https://")):
+                return target
+        except Exception:
+            pass
+    return url
+
+
+async def _search_bing(query: str) -> list[dict]:
+    headers = {"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}
+    async with httpx.AsyncClient(timeout=15, headers=headers, follow_redirects=True) as client:
+        r = await client.get("https://www.bing.com/search", params={"q": query, "setlang": "en"})
+    results = []
+    for block in re.findall(r'(?s)<li class="b_algo".*?</li>', r.text)[:8]:
+        link = re.search(r'<h2[^>]*>\s*<a[^>]+href="(https?://[^"]+)"[^>]*>(.*?)</a>', block, re.S)
+        snippet = re.search(r'<p[^>]*>(.*?)</p>', block, re.S)
+        if link:
+            results.append({"title": html_to_text(link.group(2)), "url": _bing_target(html.unescape(link.group(1))),
+                            "snippet": html_to_text(snippet.group(1)) if snippet else ""})
+    if not results and _looks_challenged(r.status_code, r.text):
+        raise SearchError(f"bot check (HTTP {r.status_code})")
+    return results
+
+
+def search_backends(searxng_url: str = "", brave_key: str = "", tavily_key: str = "",
+                    exa_key: str = "") -> list[tuple[str, object]]:
+    """Backends in the order tried: Exa (keyless) first, SearXNG as the fallback, then any keyed
+    providers, then Bing as a last resort. DuckDuckGo is left out: it answers servers with a bot check."""
+    # Looked up at call time so tests can replace them.
+    chain: list[tuple[str, object]] = [("exa", lambda q: _search_exa(exa_key, q))]
+    if searxng_url:
+        chain.append(("searxng", lambda q: _search_searxng(searxng_url, q)))
+    if brave_key:
+        chain.append(("brave", lambda q: _search_brave(brave_key, q)))
+    if tavily_key:
+        chain.append(("tavily", lambda q: _search_tavily(tavily_key, q)))
+    chain.append(("bing", lambda q: _search_bing(q)))
+    return chain
 
 
 MAX_DOWNLOAD = 20 * 1024 * 1024  # 20 MB
@@ -175,15 +320,34 @@ async def download(url: str, allow_private: bool) -> tuple[str, int, str, bytes]
     raise ValueError("too many redirects")
 
 
-def make_web_tools(searxng_url: str = "", allow_private: bool = False) -> list[Tool]:
-    async def web_search(ctx: ToolContext, query: str, max_results: int = 6) -> str:
-        results = await (_search_searxng(searxng_url, query) if searxng_url else _search_duckduckgo(query))
-        results = results[: max(1, min(int(max_results), 10))]
+def make_web_tools(searxng_url: str = "", allow_private: bool = False, brave_key: str = "",
+                   tavily_key: str = "", exa_key: str = "") -> list[Tool]:
+    backends = search_backends(searxng_url, brave_key, tavily_key, exa_key)
+
+    async def web_search(ctx: ToolContext, query: str, max_results: int = 6) -> str | ToolOutput:
+        results: list[dict] = []
+        failures: list[str] = []
+        for name, backend in backends:
+            try:
+                results = await backend(query)
+            except (SearchError, httpx.HTTPError, ValueError) as exc:
+                failures.append(f"{name}: {exc or type(exc).__name__}")
+                continue
+            if results:
+                break
+            failures.append(f"{name}: no results")
+        results = [r for r in results if r.get("url")][: max(1, min(int(max_results), 10))]
         if not results:
-            return "No results. Try different or fewer words, or a more specific site name in the query."
+            logger.warning("web_search found nothing for %r (%s)", query, "; ".join(failures))
+            return ToolOutput(
+                f"Web search returned no results ({'; '.join(failures)}). This is a search problem, not proof "
+                "that the information doesn't exist. Try a shorter or different query once, then read likely "
+                "sources directly with web_fetch: a Wikipedia article (https://en.wikipedia.org/wiki/Topic_name), "
+                "an official site, or a news RSS feed. Don't tell the owner you found nothing until you have "
+                "tried to read at least one or two pages.", is_error=True)
         for r in results:
             ctx.add_source("search", r["url"], r["title"])
-        return "\n\n".join(f"{i}. {r['title']}\n{r['url']}\n{r['snippet']}" for i, r in enumerate(results, 1))
+        return "\n\n".join(f"{i}. {r['title']}" + (f" ({r['published']})" if r.get('published') else "") + f"\n{r['url']}\n{r['snippet']}" for i, r in enumerate(results, 1))
 
     async def web_fetch(ctx: ToolContext, url: str) -> str | ToolOutput:
         if is_blocked(ctx.session_id, url):

@@ -58,6 +58,10 @@ class Settings:
     browser_idle_seconds: int = field(default_factory=lambda: _int("BROWSER_IDLE_SECONDS", 300))
     browser_allow_private_hosts: bool = field(default_factory=lambda: _bool("BROWSER_ALLOW_PRIVATE_HOSTS", False))
     searxng_url: str = field(default_factory=lambda: os.getenv("SEARXNG_URL", ""))
+    # Optional search APIs, tried before keyless scraping (which search engines often block from servers).
+    brave_search_api_key: str = field(default_factory=lambda: os.getenv("BRAVE_SEARCH_API_KEY", ""))
+    exa_api_key: str = field(default_factory=lambda: os.getenv("EXA_API_KEY", ""))
+    tavily_api_key: str = field(default_factory=lambda: os.getenv("TAVILY_API_KEY", ""))
 
     # Web API access
     app_access_key: str = field(default_factory=lambda: os.getenv("APP_ACCESS_KEY", ""))
